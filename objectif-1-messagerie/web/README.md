@@ -30,3 +30,4 @@ npm run sync:core
 ```
   Le core est copié dans `src/core` (jamais dans `public/` : Vite refuse d'y importer du code) et chargé par `src/lib/tm.ts` ; sans lui l'interface marche avec les mocks.
 - Règles TModeler web : `TextField` / `BoolField` avec `.default(...)` ; nom de base = nom + version (`DB_VERSION` dans `NGomaCore.kt`, l'incrémenter repart d'une base vide).
+- Test Git : Sokhna Maimouna Thiam 
