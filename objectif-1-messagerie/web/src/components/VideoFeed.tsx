@@ -255,8 +255,8 @@ function PublishDialog({ onClose, onDone }: { onClose: () => void; onDone: () =>
   const preview = file ? URL.createObjectURL(file) : ''
   useEffect(() => () => { if (preview) URL.revokeObjectURL(preview) }, [preview])
 
-  function publish() {
-    videoBridge.publish({ caption, file: file ?? undefined })
+  async function publish() {
+    await videoBridge.publish({ caption, file: file ?? undefined })
     onDone()
   }
 

@@ -7,13 +7,20 @@ export default function Auth({ onDone }: { onDone: (u: User) => void }) {
   const [id, setId] = useState('')
   const [pwd, setPwd] = useState('')
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
 
   async function submit(e: FormEvent) {
     e.preventDefault()
     setBusy(true)
-    const u = register ? await accountBridge.register(name, id, pwd) : await accountBridge.login(id, pwd)
-    setBusy(false)
-    onDone(u)
+    setError('')
+    try {
+      const u = register ? await accountBridge.register(name, id, pwd) : await accountBridge.login(id, pwd)
+      onDone(u)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Connexion impossible')
+    } finally {
+      setBusy(false)
+    }
   }
 
   const input =
@@ -27,13 +34,14 @@ export default function Auth({ onDone }: { onDone: (u: User) => void }) {
         {register && <input className={input} placeholder="Nom" value={name} onChange={(e) => setName(e.target.value)} />}
         <input className={input} placeholder="Téléphone ou e-mail" value={id} onChange={(e) => setId(e.target.value)} />
         <input className={input} type="password" placeholder="Mot de passe" value={pwd} onChange={(e) => setPwd(e.target.value)} />
+        {error && <p className="text-sm text-negative">{error}</p>}
         <button disabled={busy} className="rounded-xl bg-brand hover:bg-brand-dark text-white font-semibold py-3 disabled:opacity-60">
           {register ? "S'inscrire" : 'Se connecter'}
         </button>
         <button type="button" className="text-sm text-brand font-medium" onClick={() => setRegister(!register)}>
           {register ? "J'ai déjà un compte" : 'Créer un compte'}
         </button>
-        <p className="text-xs text-secondary/70">Mode démo : tout identifiant est accepté.</p>
+        <p className="text-xs text-secondary/70">Compte démo : demo@ngoma / demo. Sinon, créez un compte.</p>
       </form>
     </div>
   )

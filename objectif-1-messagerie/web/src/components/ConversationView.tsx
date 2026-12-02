@@ -116,7 +116,7 @@ export default function ConversationView({ conv, bridge }: { conv: Conversation;
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0]
-            if (f) bridge.send(conv.id, '', { attachment: f.name })
+            if (f) bridge.send(conv.id, '', { attachment: f })
             e.target.value = ''
           }}
         />

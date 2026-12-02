@@ -20,6 +20,8 @@ export type Conversation = {
   pinned: boolean
   muted: boolean
   archived: boolean
+  /** Dernier message non supprimé, fourni par le contrôleur TModeler. */
+  last?: Message
 }
 
 /** Interface UI <-> TModeler : compte. Remplacer le mock par une implémentation TModeler. */
@@ -42,7 +44,7 @@ export interface MessagingBridge {
   conversations(): Conversation[]
   messages(conversationId: number): Message[]
   lastMessage(conversationId: number): Message | undefined
-  send(conversationId: number, text: string, opts?: { replyToId?: number; attachment?: string }): void
+  send(conversationId: number, text: string, opts?: { replyToId?: number; attachment?: File | string }): void
   edit(messageId: number, text: string): void
   remove(messageId: number): void
   react(messageId: number, emoji: string): void
@@ -86,7 +88,7 @@ export interface VideoBridge {
   /** Fil d'actualité : publications de tous les utilisateurs, la plus récente en premier. */
   posts(): Post[]
   userPosts(userId: number): Post[]
-  publish(input: { caption: string; file?: File }): Post
+  publish(input: { caption: string; file?: File }): Promise<Post>
   editPost(postId: number, caption: string): void
   removePost(postId: number): void
   /** Aime ou n'aime plus (bascule) pour l'utilisateur connecté. */

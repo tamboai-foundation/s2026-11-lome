@@ -112,10 +112,11 @@ export class MessagingBridgeMock implements MessagingBridge {
     return [...this.messages(conversationId)].reverse().find((m) => !m.deleted)
   }
 
-  send(conversationId: number, text: string, opts?: { replyToId?: number; attachment?: string }) {
+  send(conversationId: number, text: string, opts?: { replyToId?: number; attachment?: File | string }) {
+    const attachment = opts?.attachment instanceof File ? opts.attachment.name : opts?.attachment
     this.msgs.push({
       id: this.nextId++, conversationId, authorId: ME, text, time: Date.now(),
-      replyToId: opts?.replyToId, attachment: opts?.attachment, reactions: {},
+      replyToId: opts?.replyToId, attachment, reactions: {},
     })
     this.emit()
     // Réponse simulée d'un interlocuteur
@@ -204,7 +205,7 @@ export class VideoBridgeMock implements VideoBridge {
   userPosts(userId: number) {
     return this.posts().filter((p) => p.authorId === userId)
   }
-  publish(input: { caption: string; file?: File }) {
+  async publish(input: { caption: string; file?: File }): Promise<Post> {
     const post: Post = {
       id: this.nextId++, authorId: ME, caption: input.caption.trim(),
       mediaUrl: input.file ? URL.createObjectURL(input.file) : '',
