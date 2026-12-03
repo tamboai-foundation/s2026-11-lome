@@ -1,20 +1,10 @@
 // Implémentations TModeler des trois ponts UI. Toutes les données viennent du core Kotlin/Wasm.
-import { getCore, hasCore, type NGomaCore } from './tm'
+// Le core exécute chaque accès dans `TGate.data` (différé) : toutes ces méthodes renvoient une Promise.
+import { call, getCore, hasCore, type CoreOp, type NGomaCore } from './tm'
 import type { AccountBridge, Conversation, Message, MessagingBridge, Post, PostComment, User, VideoBridge } from './types'
 
 const SESSION_KEY = 'ngoma_user_id'
 const CHUNK_BYTES = 48 * 1024
-
-function parse<T>(json: string): T {
-  try {
-    const value = JSON.parse(json) as T & { error?: string }
-    if (value && value.error) throw new Error(messageOf(value.error))
-    return value
-  } catch (e) {
-    if (e instanceof Error && !/Unexpected token|JSON/.test(e.message)) throw e
-    throw new Error('Réponse TModeler invalide')
-  }
-}
 
 function messageOf(code: string): string {
   const messages: Record<string, string> = {
@@ -24,8 +14,23 @@ function messageOf(code: string): string {
     BAD_PASSWORD: 'Mot de passe incorrect.',
     NO_CURRENT_USER: 'Connectez-vous avant de continuer.',
     CONVERSATION_NOT_FOUND: 'Conversation introuvable.',
+    MESSAGE_NOT_FOUND: 'Message introuvable.',
+    POST_NOT_FOUND: 'Publication introuvable.',
+    COMMENT_NOT_FOUND: 'Commentaire introuvable.',
+    EMPTY_MESSAGE: 'Le message ne peut pas être vide.',
+    EMPTY_POST: 'La publication ne peut pas être vide.',
+    EMPTY_COMMENT: 'Le commentaire ne peut pas être vide.',
+    FORBIDDEN: "Vous ne pouvez pas modifier ou supprimer le contenu d'un autre utilisateur.",
+    UNKNOWN_FLAG: 'Préférence inconnue.',
+    OPERATION_FAILED: "L'opération a échoué. Réessayez.",
   }
   return messages[code] ?? code
+}
+
+/** Les exports du core renvoient `{"error":"CODE"}` : on le transforme en Error rejetée. */
+function unwrap<T>(value: T & { error?: string }): T {
+  if (value && typeof value === 'object' && value.error) throw new Error(messageOf(value.error))
+  return value
 }
 
 async function sha256(value: string): Promise<string> {
@@ -41,7 +46,10 @@ function safeName(name: string): string {
 
 const mediaCache = new Map<string, string>()
 
-/** Écrit un `File` dans le système de fichiers virtuel TModeler, par morceaux base64. */
+/**
+ * Écrit un `File` dans le système de fichiers virtuel TModeler, par morceaux base64.
+ * Le système de fichiers n'est pas la base : ces appels restent synchrones côté core.
+ */
 export async function stageFile(file: File): Promise<string> {
   const c = getCore()
   const path = `media/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safeName(file.name)}`
@@ -72,12 +80,12 @@ export function mediaUrl(path: string, kind?: string): string {
   const ext = path.split('.').pop()?.toLowerCase() ?? ''
   const mime =
     ext === 'png' ? 'image/png' :
-    ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' :
-    ext === 'gif' ? 'image/gif' :
-    ext === 'webp' ? 'image/webp' :
-    ext === 'webm' ? 'video/webm' :
-    ext === 'mp4' || ext === 'm4v' ? 'video/mp4' :
-    kind === 'image' ? 'image/jpeg' : 'video/mp4'
+      ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' :
+        ext === 'gif' ? 'image/gif' :
+          ext === 'webp' ? 'image/webp' :
+            ext === 'webm' ? 'video/webm' :
+              ext === 'mp4' || ext === 'm4v' ? 'video/mp4' :
+                kind === 'image' ? 'image/jpeg' : 'video/mp4'
   const url = `data:${mime};base64,${base64}`
   mediaCache.set(path, url)
   return url
@@ -94,39 +102,56 @@ class Listeners {
   }
 }
 
+/**
+ * L'utilisateur connecté vit dans le core (lecture immédiate, sans accès à la base).
+ * On le met à jour AVANT toute opération asynchrone pour éviter deux blocages au démarrage.
+ */
+function setCurrentUser(id: number) {
+  if (!hasCore()) return
+  getCore().ngomaSetCurrentUser(id)
+}
+
 export class TModelerAccountBridge implements AccountBridge {
   private listeners = new Listeners()
   private me: User | null = null
 
-  constructor(private readonly onUser: (id: number) => void) {}
+  constructor(private readonly onUser: (id: number) => void) { }
 
   subscribe = (listener: () => void) => this.listeners.subscribe(listener)
 
+  /** Restaure la session uniquement si l'utilisateur existe encore en base. */
   async restoreSession(): Promise<User | null> {
-    const c = getCore()
     const raw = localStorage.getItem(SESSION_KEY)
     if (!raw) return null
     const id = Number(raw)
-    if (!Number.isFinite(id)) {
+    if (!Number.isFinite(id) || id <= 0) {
       localStorage.removeItem(SESSION_KEY)
-      c.ngomaSetCurrentUser(-1)
+      setCurrentUser(-1)
       return null
     }
-    c.ngomaSetCurrentUser(id)
-    const json = c.ngomaUser(id)
+    setCurrentUser(id)
+    let json: string | null
+    try {
+      json = await call<string | null>(getCore().ngomaUser as CoreOp, id)
+    } catch (e) {
+      console.warn('Session non restaurée', e)
+      localStorage.removeItem(SESSION_KEY)
+      setCurrentUser(-1)
+      return null
+    }
     if (!json) {
       localStorage.removeItem(SESSION_KEY)
-      c.ngomaSetCurrentUser(-1)
+      setCurrentUser(-1)
       return null
     }
-    const user = parse<User>(json)
+    const user = unwrap(json as unknown as User)
     this.me = user
     this.onUser(user.id)
     return user
   }
 
-  private async open(json: string): Promise<User> {
-    const user = parse<User>(json)
+  private open(user: User, setUser = true): User {
+    if (setUser) setCurrentUser(user.id)
     localStorage.setItem(SESSION_KEY, String(user.id))
     this.me = user
     this.onUser(user.id)
@@ -135,42 +160,58 @@ export class TModelerAccountBridge implements AccountBridge {
   }
 
   async login(identifier: string, password: string): Promise<User> {
-    return this.open(getCore().ngomaLogin(identifier, await sha256(password)))
+    // Le core inscrit l'utilisateur connecté dans le même bloc TGate que la vérification.
+    const hash = await sha256(password)
+    const user = unwrap(await call<User & { error?: string }>(getCore().ngomaLogin as CoreOp, identifier, hash))
+    return this.open(user, false)
   }
 
   async register(name: string, identifier: string, password: string): Promise<User> {
-    return this.open(getCore().ngomaRegister(name, identifier, await sha256(password)))
+    const hash = await sha256(password)
+    const user = unwrap(
+      await call<User & { error?: string }>(getCore().ngomaRegister as CoreOp, name, identifier, hash),
+    )
+    return this.open(user, false)
   }
 
   async logout(): Promise<void> {
-    getCore().ngomaLogout()
+    if (hasCore()) getCore().ngomaLogout()
     localStorage.removeItem(SESSION_KEY)
     this.me = null
     this.onUser(-1)
     this.listeners.emit()
   }
 
-  users(query = ''): User[] {
+  async users(query = ''): Promise<User[]> {
     if (!hasCore()) return []
-    return parse<User[]>(getCore().ngomaUsers(query))
+    return unwrap(await call<User[]>(getCore().ngomaUsers as CoreOp, query))
   }
 
-  user(id: number): User | undefined {
+  async user(id: number): Promise<User | undefined> {
     if (!hasCore() || id <= 0) return undefined
-    const json = getCore().ngomaUser(id)
-    return json ? parse<User>(json) : undefined
+    const user = await call<User | null>(getCore().ngomaUser as CoreOp, id)
+    return user ?? undefined
   }
 
-  updateProfile(patch: { name?: string; bio?: string }): void {
-    if (!hasCore()) return
-    const current: User = this.me ?? this.user(Number(localStorage.getItem(SESSION_KEY) ?? -1)) ?? { id: -1, name: '' }
-    const json = getCore().ngomaUpdateProfile(patch.name ?? current.name, patch.bio ?? current.bio ?? '')
-    this.me = parse<User>(json)
+  async updateProfile(patch: { name?: string; bio?: string }): Promise<User | null> {
+    if (!hasCore()) return null
+    const current = this.me ?? (await this.user(Number(localStorage.getItem(SESSION_KEY) ?? -1)))
+    if (!current) return null
+    const user = unwrap(
+      await call<User & { error?: string }>(
+        getCore().ngomaUpdateProfile as CoreOp,
+        patch.name ?? current.name,
+        patch.bio ?? current.bio ?? '',
+      ),
+    )
+    this.me = user
     this.listeners.emit()
+    return user
   }
 
   async deleteAccount(): Promise<void> {
-    getCore().ngomaDeleteAccount()
+    const c = getCore()
+    unwrap(await call<{ ok: boolean } & { error?: string }>(c.ngomaDeleteAccount as CoreOp))
     localStorage.removeItem(SESSION_KEY)
     this.me = null
     this.onUser(-1)
@@ -184,82 +225,92 @@ export class TModelerMessagingBridge implements MessagingBridge {
 
   subscribe = (listener: () => void) => this.listeners.subscribe(listener)
 
-  conversations(): Conversation[] {
-    return parse<Conversation[]>(this.c().ngomaConversations())
+  /** Émet une fois l'écriture confirmée par le core (jamais avant). */
+  private async write<T>(promise: Promise<T>): Promise<T> {
+    const value = await promise
+    this.listeners.emit()
+    return value
   }
 
-  messages(conversationId: number): Message[] {
-    return parse<Message[]>(this.c().ngomaMessages(conversationId))
+  async conversations(): Promise<Conversation[]> {
+    return unwrap(await call<Conversation[]>(this.c().ngomaConversations as CoreOp))
   }
 
-  lastMessage(conversationId: number): Message | undefined {
-    return this.conversations().find((c) => c.id === conversationId)?.last
-      ?? [...this.messages(conversationId)].reverse().find((m) => !m.deleted)
+  async messages(conversationId: number): Promise<Message[]> {
+    return unwrap(await call<Message[]>(this.c().ngomaMessages as CoreOp, conversationId))
   }
 
-  send(conversationId: number, text: string, opts?: { replyToId?: number; attachment?: File | string }): void {
-    const c = this.c()
+  async lastMessage(conversationId: number): Promise<Message | undefined> {
+    const [convs, messages] = await Promise.all([this.conversations(), this.messages(conversationId)])
+    const fromList = convs.find((c) => c.id === conversationId)?.last
+    return fromList ?? [...messages].reverse().find((m) => !m.deleted)
+  }
+
+  async send(conversationId: number, text: string, opts?: { replyToId?: number; attachment?: File | string }): Promise<Message> {
     const replyToId = opts?.replyToId ?? -1
     const attachment = opts?.attachment
-    const finish = (value: string) => {
-      c.ngomaSend(conversationId, text, replyToId, value)
-      this.listeners.emit()
-    }
+    let path = ''
     if (attachment instanceof File) {
-      void stageFile(attachment).then(finish).catch((e: unknown) => {
+      try {
+        path = await stageFile(attachment)
+      } catch (e) {
         // Ne jamais stocker un nom de fichier à la place d'un TFile inexistant,
         // ni créer un message vide quand la pièce jointe est le seul contenu.
         console.warn('Pièce jointe non enregistrée', e)
-        if (text.trim()) finish('')
-      })
-      return
+        if (!text.trim()) throw e
+      }
+    } else if (typeof attachment === 'string') {
+      path = attachment
     }
-    finish(attachment ?? '')
+    return this.write(
+      call<Message & { error?: string }>(this.c().ngomaSend as CoreOp, conversationId, text, replyToId, path).then(unwrap),
+    )
   }
 
-  edit(messageId: number, text: string): void {
-    this.c().ngomaEditMessage(messageId, text)
-    this.listeners.emit()
+  async edit(messageId: number, text: string): Promise<Message> {
+    return this.write(
+      call<Message & { error?: string }>(this.c().ngomaEditMessage as CoreOp, messageId, text).then(unwrap),
+    )
   }
 
-  remove(messageId: number): void {
-    this.c().ngomaDeleteMessage(messageId)
-    this.listeners.emit()
+  async remove(messageId: number): Promise<Message> {
+    return this.write(
+      call<Message & { error?: string }>(this.c().ngomaDeleteMessage as CoreOp, messageId).then(unwrap),
+    )
   }
 
-  react(messageId: number, emoji: string): void {
-    this.c().ngomaReact(messageId, emoji)
-    this.listeners.emit()
+  async react(messageId: number, emoji: string): Promise<Message> {
+    return this.write(
+      call<Message & { error?: string }>(this.c().ngomaReact as CoreOp, messageId, emoji).then(unwrap),
+    )
   }
 
-  markRead(conversationId: number): void {
-    this.c().ngomaMarkRead(conversationId)
-    this.listeners.emit()
+  async markRead(conversationId: number): Promise<void> {
+    await call<{ ok: boolean }>(this.c().ngomaMarkRead as CoreOp, conversationId)
   }
 
-  private flag(conversationId: number, name: string, value: boolean) {
-    this.c().ngomaSetFlag(conversationId, name, value)
-    this.listeners.emit()
+  private async flag(conversationId: number, name: string, value: boolean): Promise<void> {
+    await this.write(call<{ ok: boolean }>(this.c().ngomaSetFlag as CoreOp, conversationId, name, value))
   }
 
-  setPinned(conversationId: number, value: boolean): void { this.flag(conversationId, 'pinned', value) }
-  setMuted(conversationId: number, value: boolean): void { this.flag(conversationId, 'muted', value) }
-  setArchived(conversationId: number, value: boolean): void { this.flag(conversationId, 'archived', value) }
+  setPinned(conversationId: number, value: boolean): Promise<void> { return this.flag(conversationId, 'pinned', value) }
+  setMuted(conversationId: number, value: boolean): Promise<void> { return this.flag(conversationId, 'muted', value) }
+  setArchived(conversationId: number, value: boolean): Promise<void> { return this.flag(conversationId, 'archived', value) }
 
-  createConversation(title: string): number {
+  /** Avec un utilisateur : réutilise la conversation existante ou en crée une. Sinon : par titre. */
+  async createConversation(title: string, user?: User): Promise<number> {
     const c = this.c()
-    const match = c.ngomaUsers(title.trim()).startsWith('[')
-      ? parse<User[]>(c.ngomaUsers(title.trim())).find((u) => u.name === title.trim())
-      : undefined
-    const id = match ? c.ngomaStartConversationWith(match.id) : c.ngomaCreateConversation(title)
+    const res = user
+      ? await call<{ id: number } & { error?: string }>(c.ngomaStartConversationWith as CoreOp, user.id)
+      : await call<{ id: number } & { error?: string }>(c.ngomaCreateConversation as CoreOp, title)
     this.listeners.emit()
-    return id
+    return unwrap(res).id
   }
 }
 
 function hydrate(post: Post): Post {
-  const mediaUrlValue = mediaUrl(post.mediaUrl, post.mediaType)
-  return mediaUrlValue === post.mediaUrl ? post : { ...post, mediaUrl: mediaUrlValue }
+  const value = mediaUrl(post.mediaUrl, post.mediaType)
+  return value === post.mediaUrl ? post : { ...post, mediaUrl: value }
 }
 
 export class TModelerVideoBridge implements VideoBridge {
@@ -268,12 +319,18 @@ export class TModelerVideoBridge implements VideoBridge {
 
   subscribe = (listener: () => void) => this.listeners.subscribe(listener)
 
-  posts(): Post[] {
-    return parse<Post[]>(this.c().ngomaPosts(-1)).map(hydrate)
+  private async write<T>(promise: Promise<T>): Promise<T> {
+    const value = await promise
+    this.listeners.emit()
+    return value
   }
 
-  userPosts(userId: number): Post[] {
-    return parse<Post[]>(this.c().ngomaPosts(userId)).map(hydrate)
+  async posts(): Promise<Post[]> {
+    return unwrap(await call<Post[]>(this.c().ngomaPosts as CoreOp, -1)).map(hydrate)
+  }
+
+  async userPosts(userId: number): Promise<Post[]> {
+    return unwrap(await call<Post[]>(this.c().ngomaPosts as CoreOp, userId)).map(hydrate)
   }
 
   async publish(input: { caption: string; file?: File }): Promise<Post> {
@@ -286,49 +343,59 @@ export class TModelerVideoBridge implements VideoBridge {
         path = await stageFile(input.file)
       } catch (e) {
         console.warn('Publication sans média', e)
+        if (!input.caption.trim()) throw e
       }
     }
-    const post = hydrate(parse<Post>(c.ngomaPublish(input.caption, path, kind)))
-    this.listeners.emit()
-    return post
+    const post = await this.write(
+      call<Post & { error?: string }>(c.ngomaPublish as CoreOp, input.caption, path, kind).then(unwrap),
+    )
+    return hydrate(post)
   }
 
-  editPost(postId: number, caption: string): void {
-    this.c().ngomaEditPost(postId, caption)
-    this.listeners.emit()
+  async editPost(postId: number, caption: string): Promise<Post> {
+    const post = await this.write(
+      call<Post & { error?: string }>(this.c().ngomaEditPost as CoreOp, postId, caption).then(unwrap),
+    )
+    return hydrate(post)
   }
 
-  removePost(postId: number): void {
-    this.c().ngomaDeletePost(postId)
-    this.listeners.emit()
+  async removePost(postId: number): Promise<Post | null> {
+    await this.write(call<{ ok: boolean } & { error?: string }>(this.c().ngomaDeletePost as CoreOp, postId).then(unwrap))
+    return null
   }
 
-  toggleLike(postId: number): void {
-    this.c().ngomaTogglePostLike(postId)
-    this.listeners.emit()
+  async toggleLike(postId: number): Promise<Post> {
+    const post = await this.write(
+      call<Post & { error?: string }>(this.c().ngomaTogglePostLike as CoreOp, postId).then(unwrap),
+    )
+    return hydrate(post)
   }
 
-  comments(postId: number): PostComment[] {
-    return parse<PostComment[]>(this.c().ngomaComments(postId))
+  async comments(postId: number): Promise<PostComment[]> {
+    return unwrap(await call<PostComment[]>(this.c().ngomaComments as CoreOp, postId))
   }
 
-  addComment(postId: number, text: string, parentId?: number): void {
-    this.c().ngomaAddComment(postId, text, parentId ?? -1)
-    this.listeners.emit()
+  async addComment(postId: number, text: string, parentId?: number): Promise<PostComment> {
+    return this.write(
+      call<PostComment & { error?: string }>(this.c().ngomaAddComment as CoreOp, postId, text, parentId ?? -1).then(unwrap),
+    )
   }
 
-  editComment(commentId: number, text: string): void {
-    this.c().ngomaEditComment(commentId, text)
-    this.listeners.emit()
+  async editComment(commentId: number, text: string): Promise<PostComment> {
+    return this.write(
+      call<PostComment & { error?: string }>(this.c().ngomaEditComment as CoreOp, commentId, text).then(unwrap),
+    )
   }
 
-  removeComment(commentId: number): void {
-    this.c().ngomaDeleteComment(commentId)
-    this.listeners.emit()
+  async removeComment(commentId: number): Promise<PostComment> {
+    return this.write(
+      call<PostComment & { error?: string }>(this.c().ngomaDeleteComment as CoreOp, commentId).then(unwrap),
+    )
   }
 
-  toggleCommentLike(commentId: number): void {
-    this.c().ngomaToggleCommentLike(commentId)
-    this.listeners.emit()
+  async toggleCommentLike(commentId: number): Promise<PostComment> {
+    return this.write(
+      call<PostComment & { error?: string }>(this.c().ngomaToggleCommentLike as CoreOp, commentId).then(unwrap),
+    )
   }
 }

@@ -18,10 +18,10 @@ const TABS: { id: Tab; label: string; icon: string }[] = [
 export default function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
   const [tab, setTab] = useState<Tab>('messages')
   // Demande d'ouverture d'une conversation avec une personne (bouton « Écrire » de l'écran Personnes)
-  const [openChatWith, setOpenChatWith] = useState<string | null>(null)
+  const [openChatWith, setOpenChatWith] = useState<User | null>(null)
 
-  function writeTo(name: string) {
-    setOpenChatWith(name)
+  function writeTo(user: User) {
+    setOpenChatWith(user)
     setTab('messages')
   }
 

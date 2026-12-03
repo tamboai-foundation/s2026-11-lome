@@ -1,44 +1,55 @@
 // Chargement du core Kotlin/Wasm (TModeler) et contrat d'exports NGoma.
 // Le core est construit par `npm run core:build` puis copié par `npm run sync:core` dans src/core.
+//
+// Contrat : chaque opération qui lit ou écrit des données reçoit un callback `(String) -> Unit`.
+// Le core appelle ce callback UNE seule fois, depuis un bloc TGate.data (exécution différée), avec
+// le résultat JSON ou {"error":"CODE"}. La fonction `call` ci-dessous transforme ce callback en
+// Promise, seule forme utilisée par les ponts TypeScript.
 import { DB_NAME } from './config'
+
+type Done = (json: string) => void
+
+/** Signature commune des exports asynchrones du core. */
+export type CoreOp = (...args: [...unknown[], Done]) => void
 
 export type NGomaCore = {
   ngomaInit(dbName: string): boolean
   ngomaSetCurrentUser(id: number): void
   ngomaCurrentUserId(): number
-  ngomaRegister(name: string, identifier: string, passwordHash: string): string
-  ngomaLogin(identifier: string, passwordHash: string): string
+  ngomaRegister(name: string, identifier: string, passwordHash: string, done: Done): void
+  ngomaLogin(identifier: string, passwordHash: string, done: Done): void
   ngomaLogout(): void
-  ngomaUsers(query: string): string
-  ngomaUser(id: number): string
-  ngomaUpdateProfile(name: string, bio: string): string
-  ngomaDeleteAccount(): boolean
-  ngomaConversations(): string
-  ngomaMessages(conversationId: number): string
-  ngomaSend(conversationId: number, text: string, replyToId: number, attachment: string): string
-  ngomaEditMessage(messageId: number, text: string): boolean
-  ngomaDeleteMessage(messageId: number): boolean
-  ngomaReact(messageId: number, emoji: string): boolean
-  ngomaMarkRead(conversationId: number): void
-  ngomaSetFlag(conversationId: number, flag: string, value: boolean): void
-  ngomaCreateConversation(title: string): number
-  ngomaStartConversationWith(userId: number): number
-  ngomaPosts(userId: number): string
-  ngomaPublish(caption: string, mediaPath: string, mediaType: string): string
-  ngomaEditPost(postId: number, caption: string): boolean
-  ngomaDeletePost(postId: number): boolean
-  ngomaTogglePostLike(postId: number): void
-  ngomaComments(postId: number): string
-  ngomaAddComment(postId: number, text: string, parentId: number): void
-  ngomaEditComment(commentId: number, text: string): boolean
-  ngomaDeleteComment(commentId: number): boolean
-  ngomaToggleCommentLike(commentId: number): void
+  ngomaUsers(query: string, done: Done): void
+  ngomaUser(id: number, done: Done): void
+  ngomaUpdateProfile(name: string, bio: string, done: Done): void
+  ngomaDeleteAccount(done: Done): void
+  ngomaConversations(done: Done): void
+  ngomaMessages(conversationId: number, done: Done): void
+  ngomaSend(conversationId: number, text: string, replyToId: number, attachment: string, done: Done): void
+  ngomaEditMessage(messageId: number, text: string, done: Done): void
+  ngomaDeleteMessage(messageId: number, done: Done): void
+  ngomaReact(messageId: number, emoji: string, done: Done): void
+  ngomaMarkRead(conversationId: number, done: Done): void
+  ngomaSetFlag(conversationId: number, flag: string, value: boolean, done: Done): void
+  ngomaCreateConversation(title: string, done: Done): void
+  ngomaStartConversationWith(userId: number, done: Done): void
+  ngomaPosts(userId: number, done: Done): void
+  ngomaPublish(caption: string, mediaPath: string, mediaType: string, done: Done): void
+  ngomaEditPost(postId: number, caption: string, done: Done): void
+  ngomaDeletePost(postId: number, done: Done): void
+  ngomaTogglePostLike(postId: number, done: Done): void
+  ngomaComments(postId: number, done: Done): void
+  ngomaAddComment(postId: number, text: string, parentId: number, done: Done): void
+  ngomaEditComment(commentId: number, text: string, done: Done): void
+  ngomaDeleteComment(commentId: number, done: Done): void
+  ngomaToggleCommentLike(commentId: number, done: Done): void
+  // Le système de fichiers virtuel TModeler n'est pas la base : ces appels restent synchrones.
   ngomaStageFile(path: string, base64: string, append: boolean): boolean
   ngomaReadFileBase64(path: string): string
   ngomaDiscardFile(path: string): boolean
   ngomaFileExists(path: string): boolean
-  ngomaCreateNote(title: string, content: string): number
-  ngomaNoteCount(): number
+  ngomaCreateNote(title: string, content: string, done: Done): void
+  ngomaNoteCount(done: Done): void
 }
 
 let core: NGomaCore | null = null
@@ -80,12 +91,38 @@ export function hasCore(): boolean {
   return core != null
 }
 
-export function noteCount(): number | null {
-  return core ? core.ngomaNoteCount() : null
+/**
+ * Appelle un export asynchrone du core et attend son callback.
+ * `TGate.data` étant différé, le résultat n'arrive jamais de façon synchrone : d'où la Promise.
+ */
+export function call<T>(op: CoreOp, ...args: unknown[]): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    try {
+      op(...args, (json: string) => {
+        if (settled) return
+        settled = true
+        try {
+          resolve(JSON.parse(json) as T)
+        } catch {
+          reject(new Error('Réponse TModeler invalide'))
+        }
+      })
+    } catch (e) {
+      settled = true
+      reject(e instanceof Error ? e : new Error(String(e)))
+    }
+  })
 }
 
-export function createNote(title: string, content: string): boolean {
+export async function noteCount(): Promise<number | null> {
+  if (!core) return null
+  const res = await call<{ count: number }>(core.ngomaNoteCount as CoreOp)
+  return res.count
+}
+
+export async function createNote(title: string, content: string): Promise<boolean> {
   if (!core) return false
-  core.ngomaCreateNote(title, content)
+  await call<{ id: number }>(core.ngomaCreateNote as CoreOp, title, content)
   return true
 }

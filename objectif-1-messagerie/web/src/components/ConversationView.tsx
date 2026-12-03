@@ -1,32 +1,64 @@
 import { useEffect, useRef, useState } from 'react'
-import { ME, type Conversation, type Message, type MessagingBridge } from '../lib/bridge'
+import { live, ME, type Conversation, type Message, type MessagingBridge } from '../lib/bridge'
 import { Avatar, hour, useBridge } from './Home'
 
 const EMOJIS = ['👍', '❤️', '😂', '😮']
 
 export default function ConversationView({ conv, bridge }: { conv: Conversation; bridge: MessagingBridge }) {
-  const messages = useBridge(bridge, () => bridge.messages(conv.id))
+  const messages = useBridge(bridge, () => live.messaging.messages(conv.id))
   const [input, setInput] = useState('')
   const [replyTo, setReplyTo] = useState<Message | null>(null)
   const [editing, setEditing] = useState<Message | null>(null)
   const [menuFor, setMenuFor] = useState<number | null>(null)
   const [headerMenu, setHeaderMenu] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
   const endRef = useRef<HTMLDivElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' })
-    bridge.markRead(conv.id)
+    void bridge.markRead(conv.id).catch((e: unknown) => console.warn('Marquage non enregistré', e))
   }, [messages.length, conv.id, bridge])
+
+  /** Exécute une écriture : une seule à la fois, erreur affichée, saisie conservée en cas d'échec. */
+  async function run(action: () => Promise<unknown>, onSuccess: () => void) {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await action()
+      onSuccess()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Opération impossible')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   function submit() {
     const text = input.trim()
-    if (!text) return
-    if (editing) bridge.edit(editing.id, text)
-    else bridge.send(conv.id, text, { replyToId: replyTo?.id })
-    setInput('')
-    setReplyTo(null)
-    setEditing(null)
+    if (!text || busy) return
+    if (editing) {
+      const target = editing
+      void run(() => bridge.edit(target.id, text), () => {
+        setInput('')
+        setEditing(null)
+      })
+    } else {
+      const reply = replyTo
+      void run(() => bridge.send(conv.id, text, { replyToId: reply?.id }), () => {
+        setInput('')
+        setReplyTo(null)
+      })
+    }
+  }
+
+  function attach(file: File) {
+    setError('')
+    void bridge
+      .send(conv.id, '', { attachment: file })
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : 'Pièce jointe refusée'))
   }
 
   const banner = editing ? 'Modification du message' : replyTo ? `Réponse à : ${replyTo.text}` : null
@@ -39,13 +71,13 @@ export default function ConversationView({ conv, bridge }: { conv: Conversation;
         <button className="text-xl px-2" onClick={() => setHeaderMenu(!headerMenu)}>⋮</button>
         {headerMenu && (
           <div className="absolute right-3 top-14 z-10 bg-white rounded-xl shadow-lg border border-hairline py-1 w-56 text-sm">
-            <MenuItem onClick={() => { bridge.setPinned(conv.id, !conv.pinned); setHeaderMenu(false) }}>
+            <MenuItem onClick={() => { void run(() => bridge.setPinned(conv.id, !conv.pinned), () => setHeaderMenu(false)) }}>
               {conv.pinned ? 'Désépingler' : 'Épingler'}
             </MenuItem>
-            <MenuItem onClick={() => { bridge.setMuted(conv.id, !conv.muted); setHeaderMenu(false) }}>
+            <MenuItem onClick={() => { void run(() => bridge.setMuted(conv.id, !conv.muted), () => setHeaderMenu(false)) }}>
               {conv.muted ? 'Réactiver les notifications' : 'Mettre en sourdine'}
             </MenuItem>
-            <MenuItem onClick={() => { bridge.setArchived(conv.id, !conv.archived); setHeaderMenu(false) }}>
+            <MenuItem onClick={() => { void run(() => bridge.setArchived(conv.id, !conv.archived), () => setHeaderMenu(false)) }}>
               {conv.archived ? 'Désarchiver' : 'Archiver'}
             </MenuItem>
           </div>
@@ -84,14 +116,14 @@ export default function ConversationView({ conv, bridge }: { conv: Conversation;
                   <div className={`absolute z-10 top-full mt-1 ${mine ? 'right-0' : 'left-0'} bg-white rounded-xl shadow-lg border border-hairline py-1 w-48 text-sm`}>
                     <div className="flex px-2">
                       {EMOJIS.map((e) => (
-                        <button key={e} className="flex-1 py-1" onClick={() => { bridge.react(m.id, e); setMenuFor(null) }}>{e}</button>
+                        <button key={e} className="flex-1 py-1" onClick={() => { void run(() => bridge.react(m.id, e), () => setMenuFor(null)) }}>{e}</button>
                       ))}
                     </div>
                     <MenuItem onClick={() => { setReplyTo(m); setEditing(null); setMenuFor(null) }}>Répondre</MenuItem>
                     {mine && (
                       <>
                         <MenuItem onClick={() => { setEditing(m); setReplyTo(null); setInput(m.text); setMenuFor(null) }}>Modifier</MenuItem>
-                        <MenuItem onClick={() => { bridge.remove(m.id); setMenuFor(null) }}>Supprimer</MenuItem>
+                        <MenuItem onClick={() => { void run(() => bridge.remove(m.id), () => setMenuFor(null)) }}>Supprimer</MenuItem>
                       </>
                     )}
                   </div>
@@ -103,6 +135,7 @@ export default function ConversationView({ conv, bridge }: { conv: Conversation;
         <div ref={endRef} />
       </div>
 
+      {error && <p className="bg-negative/10 text-negative text-[13px] px-4 py-1.5">{error}</p>}
       {banner && (
         <div className="flex items-center bg-brand-50 text-brand-dark text-[13px] px-4 py-1.5">
           <span className="flex-1 truncate">{banner}</span>
@@ -116,7 +149,7 @@ export default function ConversationView({ conv, bridge }: { conv: Conversation;
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0]
-            if (f) bridge.send(conv.id, '', { attachment: f })
+            if (f) attach(f)
             e.target.value = ''
           }}
         />
@@ -128,7 +161,7 @@ export default function ConversationView({ conv, bridge }: { conv: Conversation;
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && submit()}
         />
-        <button onClick={submit} className="w-11 h-11 rounded-full bg-brand hover:bg-brand-dark text-white">
+        <button onClick={submit} disabled={busy} className="w-11 h-11 rounded-full bg-brand hover:bg-brand-dark text-white disabled:opacity-50">
           {editing ? '✓' : '➤'}
         </button>
       </footer>

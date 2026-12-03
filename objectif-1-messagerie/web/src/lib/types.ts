@@ -24,7 +24,11 @@ export type Conversation = {
   last?: Message
 }
 
-/** Interface UI <-> TModeler : compte. Remplacer le mock par une implémentation TModeler. */
+/**
+ * Interface UI <-> TModeler : compte.
+ * Toute opération qui lit ou écrit des données est asynchrone : le core exécute les accès dans
+ * `TGate.data`, de façon différée. Les erreurs sont rejetées (`Error` avec un message lisible).
+ */
 export interface AccountBridge {
   restoreSession(): Promise<User | null>
   login(identifier: string, password: string): Promise<User>
@@ -32,27 +36,29 @@ export interface AccountBridge {
   logout(): Promise<void>
   /** Gestion des utilisateurs (M1 SI, module 1) : voir les users, rechercher, modifier son profil, supprimer son compte. */
   subscribe(listener: () => void): () => void
-  users(query?: string): User[]
-  user(id: number): User | undefined
-  updateProfile(patch: { name?: string; bio?: string }): void
+  users(query?: string): Promise<User[]>
+  user(id: number): Promise<User | undefined>
+  updateProfile(patch: { name?: string; bio?: string }): Promise<User | null>
   deleteAccount(): Promise<void>
 }
 
-/** Interface UI <-> TModeler : messagerie. Remplacer le mock par une implémentation TModeler. */
+/** Interface UI <-> TModeler : messagerie. */
 export interface MessagingBridge {
   subscribe(listener: () => void): () => void
-  conversations(): Conversation[]
-  messages(conversationId: number): Message[]
-  lastMessage(conversationId: number): Message | undefined
-  send(conversationId: number, text: string, opts?: { replyToId?: number; attachment?: File | string }): void
-  edit(messageId: number, text: string): void
-  remove(messageId: number): void
-  react(messageId: number, emoji: string): void
-  markRead(conversationId: number): void
-  setPinned(conversationId: number, value: boolean): void
-  setMuted(conversationId: number, value: boolean): void
-  setArchived(conversationId: number, value: boolean): void
-  createConversation(title: string): number
+  conversations(): Promise<Conversation[]>
+  messages(conversationId: number): Promise<Message[]>
+  lastMessage(conversationId: number): Promise<Message | undefined>
+  /** Envoie un message ; `attachment` peut être un fichier à enregistrer ou un chemin déjà stocké. */
+  send(conversationId: number, text: string, opts?: { replyToId?: number; attachment?: File | string }): Promise<Message>
+  edit(messageId: number, text: string): Promise<Message>
+  remove(messageId: number): Promise<Message>
+  react(messageId: number, emoji: string): Promise<Message>
+  markRead(conversationId: number): Promise<void>
+  setPinned(conversationId: number, value: boolean): Promise<void>
+  setMuted(conversationId: number, value: boolean): Promise<void>
+  setArchived(conversationId: number, value: boolean): Promise<void>
+  /** Ouvre (ou crée) la conversation : avec un utilisateur si [user] est fourni, sinon par titre. */
+  createConversation(title: string, user?: User): Promise<number>
 }
 
 /** Publication (M1 SI, module 3) : média facultatif (photo ou vidéo) et légende. `mediaUrl` vide : légende seule, affichée sur une carte colorée. */
@@ -82,20 +88,20 @@ export type PostComment = {
   likes: number[]
 }
 
-/** Interface UI <-> TModeler : publications vidéo, likes, commentaires et réponses. Remplacer le mock par une implémentation TModeler. */
+/** Interface UI <-> TModeler : publications vidéo, likes, commentaires et réponses. */
 export interface VideoBridge {
   subscribe(listener: () => void): () => void
   /** Fil d'actualité : publications de tous les utilisateurs, la plus récente en premier. */
-  posts(): Post[]
-  userPosts(userId: number): Post[]
+  posts(): Promise<Post[]>
+  userPosts(userId: number): Promise<Post[]>
   publish(input: { caption: string; file?: File }): Promise<Post>
-  editPost(postId: number, caption: string): void
-  removePost(postId: number): void
+  editPost(postId: number, caption: string): Promise<Post>
+  removePost(postId: number): Promise<Post | null>
   /** Aime ou n'aime plus (bascule) pour l'utilisateur connecté. */
-  toggleLike(postId: number): void
-  comments(postId: number): PostComment[]
-  addComment(postId: number, text: string, parentId?: number): void
-  editComment(commentId: number, text: string): void
-  removeComment(commentId: number): void
-  toggleCommentLike(commentId: number): void
+  toggleLike(postId: number): Promise<Post>
+  comments(postId: number): Promise<PostComment[]>
+  addComment(postId: number, text: string, parentId?: number): Promise<PostComment>
+  editComment(commentId: number, text: string): Promise<PostComment>
+  removeComment(commentId: number): Promise<PostComment>
+  toggleCommentLike(commentId: number): Promise<PostComment>
 }

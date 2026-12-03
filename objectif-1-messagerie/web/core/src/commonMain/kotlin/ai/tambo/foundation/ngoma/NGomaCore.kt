@@ -4,18 +4,17 @@ package ai.tambo.foundation.ngoma
 
 import ai.tambo.foundation.ngoma.generated.registerAllTModels
 import ai.tambo.foundation.ngoma.models.*
-import ai.tambo.tmodeler.field.advanced.ModelFieldGb
+import ai.tambo.tmodeler.field.advanced.ModelField
 import ai.tambo.tmodeler.field.advanced.TimeField
 import ai.tambo.tmodeler.field.media.FileField
 import ai.tambo.tmodeler.field.media.utils.TFile
-import ai.tambo.tmodeler.ms.Tms
-import ai.tambo.tmodeler.ms.ext.coreBuild
-import ai.tambo.tmodeler.ms.ext.filter
-import ai.tambo.tmodeler.ms.ext.idelete
-import ai.tambo.tmodeler.ms.ext.isave
-import ai.tambo.tmodeler.ms.ext.lazy
+import ai.tambo.tmodeler.ms.ext.all
+import ai.tambo.tmodeler.ms.ext.delete
+import ai.tambo.tmodeler.ms.ext.save
+import ai.tambo.tmodeler.scheduler.TGate
 import ai.tambo.tmodeler.tmodelerInit
 import kotlinx.datetime.Clock
+import kotlinx.datetime.Instant
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.LocalTime
@@ -28,38 +27,218 @@ import kotlin.js.ExperimentalJsExport
 import kotlin.js.JsExport
 import kotlin.js.JsName
 
+/** Écrit une erreur dans la console du navigateur (les `println` Kotlin/Wasm ne s'y affichent pas). */
+private fun jsConsoleError(text: String) {
+    js("console.error(%s)", text)
+}
+
+/** Appel direct d'une fonction JavaScript globale. */
+private external fun js(pattern: String, arg: String)
+class NgomaError(val code: String) : Exception(code)
+
 /**
  * Contrôleur CRUD NGoma (SI-M01) exposé à React.
  *
- * - Les identifiants sont les `_id` locaux TModeler (Double côté JS).
- * - Les résultats sont sérialisés en JSON (String) : le UI ne reçoit jamais d'objets Kotlin.
- * - Les écritures passent par `isave()` et les lectures par `lazy().filter().coreBuild()`.
- * - Les fichiers sont stockés dans le système de fichiers virtuel TModeler (`TFile`) ;
- *   React envoie/récupère les octets en base64 via `ngomaStageFile` / `ngomaReadFileBase64`.
+ * Règle TModeler 1.0.1 (exigence Foundation) :
+ * - toute lecture/écriture de données se fait DANS `TGate.data { }`, avec les fonctions publiques
+ *   `all()`, `save()`, `delete()`. Aucune fonction interne `i*` (isave, idelete, iget…) n'est utilisée ;
+ * - `TGate.data` exécute le bloc plus tard : aucun résultat n'est renvoyé après le bloc. Il est transmis
+ *   DEPUIS le bloc avec le callback reçu en paramètre ;
+ * - **la règle est garantie par le compilateur** : les fonctions TModeler (`all`, `save`, `delete`)
+ *   exigent un `context(TmsScope)` que seul le lambda `TGate.data { }` fournit. Toute lecture écrite
+ *   hors de ce lambda ne compile pas. C'est pourquoi chaque opération ci-dessous est un bloc unique
+ *   et que les fonctions d'aide ne prennent que des données DÉJÀ lues (jamais la base).
+ * - une opération qui lit PUIS écrit (envoi, réaction, like, suppression en cascade, inscription, jeu
+ *   de démonstration) est UN SEUL bloc : on ne suppose jamais qu'un `TGate.data` précédent est fini.
+ *
+ * Les identifiants sont les `_id_` locaux TModeler (Double côté JS). Les résultats sont sérialisés en
+ * JSON (String) ; une erreur est `{"error":"CODE"}`.
+ *
+ * Les fichiers (`TFile`) vivent dans le système de fichiers virtuel TModeler, indépendant de la base :
+ * ils ne passent pas par TGate, mais sont appelés uniquement depuis le thread principal.
  */
 object NGomaBridge {
     const val DB_VERSION = 2
     private const val DEMO_PASSWORD_HASH = "2a97516c354b68848cdbd8f54a226a0a55b21ed138e207ad6c5cbb9c00aa5aea"
+    private const val ERROR_FAILED = "OPERATION_FAILED"
 
+    /** Vrai une fois `tmodelerInit` réussi. */
     private var ready = false
+
+    /** Utilisateur connecté (`-1` : personne). */
     var currentUserId: Long = -1L
 
+    // ---------------------------------------------------------------- démarrage
+
+    /** Initialise la base (aucun accès aux données) ; le jeu de démonstration suit, dans TGate.data. */
     fun init(dbName: String): Boolean {
         if (ready) return true
         registerAllTModels()
         if (!tmodelerInit("$dbName-$DB_VERSION")) return false
         ready = true
-        if (allOf(User.tms).isEmpty()) seedDemo()
+        // Le test « table User vide ? » et le remplissage sont dans le MÊME bloc : deux démarrages
+        // rapprochés ne peuvent pas insérer deux fois les données de démonstration. `TGate.data`
+        // exécute les blocs dans l'ordre, donc les opérations suivantes attendent la fin du remplissage.
+        TGate.data {
+            try {
+                if (User.tms.all().isEmpty()) {
+            val names = listOf("Moi", "Awa Traoré", "Kofi Mensah", "Fatou Diop", "Moussa Keita", "Aïcha Bello")
+            val bios = listOf(
+                "Bienvenue sur NGoma.", "Développeuse mobile, Bamako.", "Design et vidéo, Accra.",
+                "Étudiante en informatique, Dakar.", "Cybersécurité.", "Passionnée de musique et de code.",
+            )
+            val users = names.mapIndexed { i, name ->
+                User().apply {
+                    this.name_ = name
+                    this.identifier_ = if (i == 0) "demo@ngoma" else "${name.lowercase().replace(' ', '.')}@ngoma"
+                    this.passwordHash_ = DEMO_PASSWORD_HASH
+                    this.bio_ = bios[i]
+                    this.joinedAt.setValue(ago((30 - i * 5) * 86_400_000L))
+                }.also { User.tms.save(it) }
+            }
+            val me = users[0]
+
+            fun conv(title: String, members: List<User>): Conversation {
+                val c = Conversation().apply {
+                    this.title_ = title
+                    this.createdAt.setValue(ago(86_400_000L))
+                    this.updatedAt.setValue(now())
+                }
+                Conversation.tms.save(c)
+                members.forEach { u ->
+                    ConversationParticipant().apply {
+                        this.conversation_ = c
+                        this.user_ = u
+                        this.joinedAt.setValue(ago(86_400_000L))
+                    }.also { ConversationParticipant.tms.save(it) }
+                }
+                return c
+            }
+
+            val c1 = conv("Awa Traoré", listOf(me, users[1]))
+            val c2 = conv("Équipe NGoma", listOf(me, users[1], users[2], users[3]))
+            val c3 = conv("Kofi Mensah", listOf(me, users[2]))
+            val c4 = conv("Fatou Diop", listOf(me, users[3]))
+
+            fun msg(c: Conversation, author: User, text: String, msAgo: Long) {
+                Message().apply {
+                    this.conversation_ = c
+                    this.author_ = author
+                    this.text_ = text
+                    this.createdAt.setValue(ago(msAgo))
+                }.also { Message.tms.save(it) }
+            }
+
+            msg(c1, users[1], "Salut ! Tu as vu le nouveau projet ?", 3_600_000)
+            msg(c1, users[1], "On commence demain matin.", 3_500_000)
+            msg(c2, users[2], "Bienvenue dans l'équipe NGoma.", 86_400_000)
+            msg(c2, me, "Merci, content d'être là !", 86_000_000)
+            msg(c3, users[2], "Tu peux m'envoyer le rapport ?", 7_200_000)
+            msg(c4, users[3], "Bonne journée à tous.", 172_800_000)
+
+            // Les messages des autres sont non lus : dernière lecture avant eux.
+            for ((c, readAgo) in listOf(c1 to 3_700_000L, c3 to 7_300_000L)) {
+                ConversationParticipant.tms.all()
+                    .firstOrNull { refId(it.conversation) == c._id_ && refId(it.user) == me._id_ }
+                    ?.let {
+                        it.lastReadAt.setValue(ago(readAgo))
+                        ConversationParticipant.tms.save(it)
+                    }
+            }
+
+            val captions = listOf(
+                "Ma première application de messagerie, étape par étape ✨",
+                "Un petit tour dans les coulisses de notre équipe 🎬",
+                "Astuce du jour : tester chaque écran avant de le montrer.",
+                "Pourquoi on chiffre les messages ? Explication en 30 secondes.",
+                "Bienvenue sur NGoma 👋",
+            )
+            val posts = captions.mapIndexed { i, text ->
+                Post().apply {
+                    this.author_ = users[i + 1]
+                    this.caption_ = text
+                    this.mediaType_ = ""
+                    this.createdAt.setValue(ago((i + 1) * 7_200_000L))
+                }.also { Post.tms.save(it) }
+            }
+            val likeSets = listOf(listOf(2, 3, 4), listOf(1), listOf(1, 2, 4), emptyList(), listOf(1, 2))
+            posts.forEachIndexed { i, p ->
+                likeSets[i].forEach { idx ->
+                    PostLike().apply {
+                        this.post_ = p
+                        this.user_ = users[idx]
+                        this.createdAt.setValue(now())
+                    }.also { PostLike.tms.save(it) }
+                }
+            }
+
+            fun comment(p: Post, author: User, text: String, msAgo: Long, parent: Comment? = null): Comment {
+                val c = Comment().apply {
+                    this.post_ = p
+                    this.author_ = author
+                    this.text_ = text
+                    if (parent != null) this.parent_ = parent
+                    this.createdAt.setValue(ago(msAgo))
+                }
+                Comment.tms.save(c)
+                return c
+            }
+
+            val first = posts[0]
+            val firstComment = comment(first, users[2], "Bravo, très clair !", 3_000_000)
+            comment(first, users[3], "Merci pour le partage 🙏", 2_800_000)
+            comment(first, users[1], "Merci Kofi !", 2_500_000, firstComment)
+
+            // Comportement d'origine : le compte de démonstration reste connecté après le premier démarrage.
+            currentUserId = me._id_
+    
+                }
+            } catch (t: Throwable) {
+                consoleError("seedDemo", t)
+            }
+        }
         return true
     }
 
-    // ---------------------------------------------------------------- helpers
+    // ---------------------------------------------------------------- infrastructure TGate
+
+    /**
+     * Transmet le JSON produit par [body] à [reply]. Appelé depuis un bloc `TGate.data` : c'est ce
+     * bloc qui fournit le contexte TModeler, [body] en hérite. Une exception devient
+     * `{"error":"OPERATION_FAILED"}` : jamais un faux succès.
+     */
+    private fun finish(reply: (String) -> Unit, body: () -> String) {
+        val json = try {
+            body()
+        } catch (e: NgomaError) {
+            errorJson(e.code)
+        } catch (t: Throwable) {
+            consoleError("TGate.data", t)
+            errorJson(ERROR_FAILED)
+        }
+        try {
+            reply(json)
+        } catch (t: Throwable) {
+            consoleError("callback", t)
+        }
+    }
+
+    // ---------------------------------------------------------------- helpers purs
 
     private fun now(): LocalDateTime = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
-    private fun agoMs(ms: Long): LocalDateTime =
-        Clock.System.now().toEpochMilliseconds().minus(ms).let {
-            kotlinx.datetime.Instant.fromEpochMilliseconds(it).toLocalDateTime(TimeZone.currentSystemDefault())
-        }
+
+    private fun ago(ms: Long): LocalDateTime =
+        Instant.fromEpochMilliseconds(Clock.System.now().toEpochMilliseconds() - ms)
+            .toLocalDateTime(TimeZone.currentSystemDefault())
+
+    private fun errorJson(code: String): String = "{\"error\":\"$code\"}"
+
+    /** Trace l'erreur dans la console du navigateur ET dans la sortie standard (diagnostic). */
+    private fun consoleError(where: String, t: Throwable) {
+        val text = "NGoma [$where]: ${t::class.simpleName}: ${t.message ?: t}"
+        println(text)
+        jsConsoleError(text)
+    }
 
     private fun esc(s: String): String = buildString {
         for (c in s) when (c) {
@@ -76,7 +255,7 @@ object NGomaBridge {
     private fun jb(b: Boolean): String = if (b) "true" else "false"
 
     /** Extrait l'_id local d'une référence ModelField (stocké sous forme positive ou négative). */
-    private fun refId(field: ModelFieldGb<*>): Long {
+    private fun refId(field: ModelField<*>): Long {
         val v = field.getValue() ?: return -1L
         val n = when (v) {
             is Long -> v
@@ -112,117 +291,87 @@ object NGomaBridge {
         }
     }
 
-    private fun <T : ai.tambo.tmodeler.model.TModel<T>> allOf(tms: Tms<T>): List<T> =
-        tms.with(tms.lambda).lazy().filter().coreBuild().toList()
-
-    private fun userById(id: Long): User? = allOf(User.tms).firstOrNull { it._id_ == id }
-    private fun convById(id: Long): Conversation? = allOf(Conversation.tms).firstOrNull { it._id_ == id }
-    private fun messageById(id: Long): Message? = allOf(Message.tms).firstOrNull { it._id_ == id }
-    private fun postById(id: Long): Post? = allOf(Post.tms).firstOrNull { it._id_ == id }
-    private fun commentById(id: Long): Comment? = allOf(Comment.tms).firstOrNull { it._id_ == id }
-
-    private fun participant(convId: Long, userId: Long): ConversationParticipant? =
-        allOf(ConversationParticipant.tms).firstOrNull {
-            refId(it.conversation) == convId && refId(it.user) == userId
-        }
-
-    private fun participantsOfUser(userId: Long): List<ConversationParticipant> =
-        allOf(ConversationParticipant.tms).filter { refId(it.user) == userId }
-
-    private fun ensureParticipant(convId: Long, userId: Long): ConversationParticipant {
-        participant(convId, userId)?.let { return it }
-        val p = ConversationParticipant().apply {
-            this.conversation_ = convById(convId)!!
-            this.user_ = userById(userId)!!
-            this.pinned_ = false
-            this.muted_ = false
-            this.archived_ = false
-            this.joinedAt.setValue(now())
-        }
-        p.isave()
-        return p
-    }
-
-    private fun messagesOf(convId: Long): List<Message> =
-        allOf(Message.tms).filter { refId(it.conversation) == convId }
-
-    private fun reactionsOf(msgId: Long): List<MessageReaction> =
-        allOf(MessageReaction.tms).filter { refId(it.message) == msgId }
-
-    private fun likesOfPost(postId: Long): List<PostLike> =
-        allOf(PostLike.tms).filter { refId(it.post) == postId }
-
-    private fun commentsOf(postId: Long): List<Comment> =
-        allOf(Comment.tms).filter { refId(it.post) == postId }
-
-    private fun likesOfComment(commentId: Long): List<CommentLike> =
-        allOf(CommentLike.tms).filter { refId(it.comment) == commentId }
-
+    /**
+     * Millisecondes epoch d'un TimeField.
+     * En 1.0.1, `getValue()` renvoie la valeur SÉRIALISÉE : une chaîne ISO-8601 locale
+     * (`2026-12-03T13:30:10.418`, sans fuseau). `LocalDateTime`/`LocalDate` restent acceptés.
+     */
     private fun msOf(tf: TimeField): Double {
-        val v = tf.getValue()
+        val v = tf.getValue() ?: return 0.0
         return when (v) {
             is LocalDateTime -> v.toInstant(TimeZone.currentSystemDefault()).toEpochMilliseconds().toDouble()
-            is LocalDate -> LocalDateTime(v, LocalTime(0, 0)).toInstant(TimeZone.currentSystemDefault()).toEpochMilliseconds().toDouble()
+            is LocalDate -> LocalDateTime(v, LocalTime(0, 0))
+                .toInstant(TimeZone.currentSystemDefault()).toEpochMilliseconds().toDouble()
+            is String -> {
+                val raw = v.trim().replace(' ', 'T')
+                val withTime = if (raw.length <= 10) "${raw}T00:00:00" else raw
+                // `Instant.parse` exige un fuseau : la valeur TModeler est locale, on la traite en UTC.
+                val iso = if (withTime.endsWith("Z") || withTime.contains('+') || withTime.lastIndexOf('-') > 10) {
+                    withTime
+                } else {
+                    "${withTime}Z"
+                }
+                try {
+                    Instant.parse(iso).toEpochMilliseconds().toDouble()
+                } catch (t: Throwable) {
+                    0.0
+                }
+            }
             else -> 0.0
         }
     }
 
-    private fun setTime(tf: TimeField, ms: Double) {
-        tf.setValue(kotlinx.datetime.Instant.fromEpochMilliseconds(ms.toLong()).toLocalDateTime(TimeZone.currentSystemDefault()))
-    }
-
-    private fun lastMessageOf(convId: Long): Message? =
-        messagesOf(convId).filter { !it.deleted_ }.maxByOrNull { msOf(it.createdAt) }
-
-    private fun unreadOf(convId: Long, me: Long): Int {
-        val lastRead = participant(convId, me)?.let { msOf(it.lastReadAt) } ?: 0.0
-        return messagesOf(convId).count {
-            !it.deleted_ && refId(it.author) != me && msOf(it.createdAt) > lastRead
-        }
-    }
-
-    // ---------------------------------------------------------------- DTO → JSON
-
     private fun userJson(u: User): String =
         """{"id":${u._id_},"name":${js(u.name_)},"bio":${js(u.bio_)},"joinedAt":${msOf(u.joinedAt)}}"""
 
-    private fun messageJson(m: Message): String {
+    private fun messageJson(m: Message, reactions: List<MessageReaction>): String {
         val counts = linkedMapOf<String, Int>()
-        for (r in reactionsOf(m._id_)) {
+        for (r in reactions) {
+            if (refId(r.message) != m._id_) continue
             val e = r.emoji_
             if (e.isNotBlank()) counts[e] = (counts[e] ?: 0) + 1
         }
-        val reactions = counts.entries.joinToString(",") { (k, v) -> "${js(k)}:$v" }
+        val map = counts.entries.joinToString(",") { (k, v) -> "${js(k)}:$v" }
         val reply = refId(m.replyTo)
-        return """{"id":${m._id_},"conversationId":${refId(m.conversation)},"authorId":${refId(m.author)},"text":${js(m.text_)},"time":${msOf(m.createdAt)},"replyToId":${if (reply > 0) reply.toString() else "null"},"edited":${jb(m.edited_)},"deleted":${jb(m.deleted_)},"attachment":${js(fileName(m.attachment))},"reactions":{$reactions}}"""
+        return """{"id":${m._id_},"conversationId":${refId(m.conversation)},"authorId":${refId(m.author)},"text":${js(m.text_)},"time":${msOf(m.createdAt)},"replyToId":${if (reply > 0) reply.toString() else "null"},"edited":${jb(m.edited_)},"deleted":${jb(m.deleted_)},"attachment":${js(fileName(m.attachment))},"reactions":{$map}}"""
     }
 
-    private fun conversationJson(c: Conversation, me: Long): String {
-        val p = participant(c._id_, me)
-        val last = lastMessageOf(c._id_)
-        return """{"id":${c._id_},"title":${js(c.title_)},"unread":${unreadOf(c._id_, me)},"pinned":${jb(p?.pinned_ == true)},"muted":${jb(p?.muted_ == true)},"archived":${jb(p?.archived_ == true)},"last":${if (last == null) "null" else messageJson(last)}}"""
-    }
-
-    private fun postJson(p: Post): String {
-        val likes = likesOfPost(p._id_).map { refId(it.user) }.filter { it > 0 }.joinToString(",")
+    private fun postJson(p: Post, likes: List<PostLike>): String {
+        val ids = likes.filter { refId(it.post) == p._id_ }
+            .map { refId(it.user) }.filter { it > 0 }.joinToString(",")
         val type = p.mediaType_.ifBlank { null }
-        return """{"id":${p._id_},"authorId":${refId(p.author)},"caption":${js(p.caption_)},"mediaUrl":${js(fileValue(p.media) ?: "")},"mediaType":${js(type)},"time":${msOf(p.createdAt)},"edited":${jb(p.edited_)},"likes":[$likes]}"""
+        return """{"id":${p._id_},"authorId":${refId(p.author)},"caption":${js(p.caption_)},"mediaUrl":${js(fileValue(p.media) ?: "")},"mediaType":${js(type)},"time":${msOf(p.createdAt)},"edited":${jb(p.edited_)},"likes":[$ids]}"""
     }
 
-    private fun commentJson(c: Comment): String {
-        val likes = likesOfComment(c._id_).map { refId(it.user) }.filter { it > 0 }.joinToString(",")
+    private fun commentJson(c: Comment, likes: List<CommentLike>): String {
+        val ids = likes.filter { refId(it.comment) == c._id_ }
+            .map { refId(it.user) }.filter { it > 0 }.joinToString(",")
         val parent = refId(c.parent)
-        return """{"id":${c._id_},"postId":${refId(c.post)},"authorId":${refId(c.author)},"text":${js(c.text_)},"time":${msOf(c.createdAt)},"parentId":${if (parent > 0) parent.toString() else "null"},"edited":${jb(c.edited_)},"deleted":${jb(c.deleted_)},"likes":[$likes]}"""
+        return """{"id":${c._id_},"postId":${refId(c.post)},"authorId":${refId(c.author)},"text":${js(c.text_)},"time":${msOf(c.createdAt)},"parentId":${if (parent > 0) parent.toString() else "null"},"edited":${jb(c.edited_)},"deleted":${jb(c.deleted_)},"likes":[$ids]}"""
+    }
+
+    private fun conversationJson(
+        c: Conversation,
+        me: Long,
+        participants: List<ConversationParticipant>,
+        messages: List<Message>,
+        reactions: List<MessageReaction>,
+    ): String {
+        val p = participants.firstOrNull { refId(it.conversation) == c._id_ && refId(it.user) == me }
+        val mine = messages.filter { refId(it.conversation) == c._id_ }
+        val last = mine.filter { !it.deleted_ }.maxByOrNull { msOf(it.createdAt) }
+        val lastRead = p?.let { msOf(it.lastReadAt) } ?: 0.0
+        val unread = mine.count { !it.deleted_ && refId(it.author) != me && msOf(it.createdAt) > lastRead }
+        return """{"id":${c._id_},"title":${js(c.title_)},"unread":$unread,"pinned":${jb(p?.pinned_ == true)},"muted":${jb(p?.muted_ == true)},"archived":${jb(p?.archived_ == true)},"last":${if (last == null) "null" else messageJson(last, reactions)}}"""
     }
 
     // ---------------------------------------------------------------- comptes
 
-    fun register(name: String, identifier: String, passwordHash: String): String {
+    fun register(name: String, identifier: String, passwordHash: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
         val key = identifier.trim()
-        if (key.isBlank()) return "{\"error\":\"IDENTIFIER_REQUIRED\"}"
-        if (allOf(User.tms).any { it.identifier_.equals(key, ignoreCase = true) }) {
-            return "{\"error\":\"IDENTIFIER_EXISTS\"}"
-        }
+        if (key.isBlank()) throw NgomaError("IDENTIFIER_REQUIRED")
+        val users = User.tms.all()
+        if (users.any { it.identifier_.equals(key, ignoreCase = true) }) throw NgomaError("IDENTIFIER_EXISTS")
         val u = User().apply {
             this.name_ = name.trim().ifBlank { "Utilisateur" }
             this.identifier_ = key
@@ -230,419 +379,488 @@ object NGomaBridge {
             this.bio_ = ""
             this.joinedAt.setValue(now())
         }
-        u.isave()
+        User.tms.save(u)
         currentUserId = u._id_
-        return userJson(u)
+        userJson(u)
+    }
     }
 
-    fun login(identifier: String, passwordHash: String): String {
+    fun login(identifier: String, passwordHash: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
         val key = identifier.trim()
-        val u = allOf(User.tms).firstOrNull { it.identifier_.equals(key, ignoreCase = true) }
-            ?: return "{\"error\":\"USER_NOT_FOUND\"}"
-        if (u.passwordHash_ != passwordHash) return "{\"error\":\"BAD_PASSWORD\"}"
+        val u = User.tms.all().firstOrNull { it.identifier_.equals(key, ignoreCase = true) }
+            ?: throw NgomaError("USER_NOT_FOUND")
+        if (u.passwordHash_ != passwordHash) throw NgomaError("BAD_PASSWORD")
         currentUserId = u._id_
-        return userJson(u)
+        userJson(u)
+    }
     }
 
-    fun users(query: String): String {
+    fun users(query: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
         val q = query.trim().lowercase()
-        val items = allOf(User.tms)
+        "[" + User.tms.all()
             .filter { it.name_.lowercase().contains(q) || it.bio_.lowercase().contains(q) }
-            .joinToString(",") { userJson(it) }
-        return "[$items]"
+            .joinToString(",") { userJson(it) } + "]"
+    }
     }
 
-    fun user(id: Long): String = userById(id)?.let(::userJson) ?: ""
+    /** L'utilisateur [id], ou `null` s'il n'existe pas (session obsolète). */
+    fun user(id: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        User.tms.all().firstOrNull { it._id_ == id }?.let { userJson(it) } ?: "null"
+    }
+    }
 
-    fun updateProfile(name: String, bio: String): String {
-        val u = userById(currentUserId) ?: return ""
+    fun updateProfile(name: String, bio: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val u = User.tms.all().firstOrNull { it._id_ == currentUserId }
+            ?: throw NgomaError("NO_CURRENT_USER")
         if (name.trim().isNotBlank()) u.name_ = name.trim()
         u.bio_ = bio
-        u.isave()
-        return userJson(u)
+        User.tms.save(u)
+        userJson(u)
+    }
     }
 
-    fun deleteAccount(): Boolean {
-        val u = userById(currentUserId) ?: return false
-        // Les contenus restent pour l'historique des autres, mais les liens personnels
-        // (participations, réactions, J'aime) ne doivent pas rester orphelins.
-        allOf(ConversationParticipant.tms).filter { refId(it.user) == currentUserId }
-            .forEach { ConversationParticipant.tms.idelete(it) }
-        allOf(MessageReaction.tms).filter { refId(it.user) == currentUserId }
-            .forEach { MessageReaction.tms.idelete(it) }
-        allOf(PostLike.tms).filter { refId(it.user) == currentUserId }
-            .forEach { PostLike.tms.idelete(it) }
-        allOf(CommentLike.tms).filter { refId(it.user) == currentUserId }
-            .forEach { CommentLike.tms.idelete(it) }
-        User.tms.idelete(u)
+    /**
+     * Supprime le compte et tous les liens personnels ; les contenus (messages, publications) restent
+     * pour l'historique des autres. Tout se fait dans le même bloc TGate.
+     */
+    fun deleteAccount(reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val me = currentUserId
+        val accounts = User.tms.all()
+        val mine = accounts.filter { it._id_ == me }
+        if (mine.isEmpty()) throw NgomaError("NO_CURRENT_USER")
+        ConversationParticipant.tms.delete(
+            true,
+            ConversationParticipant.tms.all().filter { refId(it.user) == me },
+        )
+        MessageReaction.tms.delete(true, MessageReaction.tms.all().filter { refId(it.user) == me })
+        PostLike.tms.delete(true, PostLike.tms.all().filter { refId(it.user) == me })
+        CommentLike.tms.delete(true, CommentLike.tms.all().filter { refId(it.user) == me })
+        // Suppression du compte : la fiche utilisateur et ses liens personnels partent ensemble.
+        User.tms.delete(true, mine)
         currentUserId = -1L
-        return true
+        """{"ok":true}"""
+    }
     }
 
     // ---------------------------------------------------------------- messagerie
 
-    fun createConversation(title: String): Double {
+    fun conversations(reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val me = currentUserId
+        val participants = ConversationParticipant.tms.all()
+        val messages = Message.tms.all()
+        val reactions = MessageReaction.tms.all()
+        val mine = participants.filter { refId(it.user) == me }.map { refId(it.conversation) }.toSet()
+        val items = Conversation.tms.all()
+            .filter { it._id_ in mine }
+            .sortedByDescending { c ->
+                messages.filter { refId(it.conversation) == c._id_ && !it.deleted_ }
+                    .maxOfOrNull { msOf(it.createdAt) } ?: 0.0
+            }
+            .joinToString(",") { conversationJson(it, me, participants, messages, reactions) }
+        "[$items]"
+    }
+    }
+
+    fun messages(conversationId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val reactions = MessageReaction.tms.all()
+        "[" + Message.tms.all()
+            .filter { refId(it.conversation) == conversationId }
+            .sortedBy { msOf(it.createdAt) }
+            .joinToString(",") { messageJson(it, reactions) } + "]"
+    }
+    }
+
+    /**
+     * Construit la participation d'un utilisateur sans toucher à la base : l'appelant l'enregistre
+     * depuis le bloc TGate où il lit la conversation et l'utilisateur.
+     */
+    private fun newParticipant(conv: Conversation, user: User): ConversationParticipant =
+        ConversationParticipant().apply {
+            this.conversation_ = conv
+            this.user_ = user
+            this.pinned_ = false
+            this.muted_ = false
+            this.archived_ = false
+            this.joinedAt.setValue(now())
+        }
+
+    fun send(conversationId: Long, text: String, replyToId: Long, attachment: String, reply: (String) -> Unit) =
+        TGate.data {
+            finish(reply) {
+            val me = currentUserId
+            val conv = Conversation.tms.all().firstOrNull { it._id_ == conversationId }
+                ?: throw NgomaError("CONVERSATION_NOT_FOUND")
+            val author = User.tms.all().firstOrNull { it._id_ == me }
+                ?: throw NgomaError("NO_CURRENT_USER")
+            val body = text.trim()
+            // RG : un message doit avoir un texte ou une pièce jointe (jamais un message vide).
+            if (body.isEmpty() && attachment.isBlank()) throw NgomaError("EMPTY_MESSAGE")
+
+            val participants = ConversationParticipant.tms.all()
+            val participation = participants.firstOrNull {
+                refId(it.conversation) == conversationId && refId(it.user) == me
+            } ?: newParticipant(conv, author).also { ConversationParticipant.tms.save(it) }
+
+            val messages = Message.tms.all()
+            val m = Message().apply {
+                this.conversation_ = conv
+                this.author_ = author
+                this.text_ = body
+                // FileField est facultatif : ne jamais lui donner une chaîne vide (isValid échouerait).
+                if (attachment.isNotBlank()) this.attachment.setValue(attachment.trim())
+                // RG7 : une réponse cite un message de la même conversation.
+                if (replyToId > 0) {
+                    messages.firstOrNull {
+                        it._id_ == replyToId && refId(it.conversation) == conversationId
+                    }?.let { this.replyTo_ = it }
+                }
+                this.createdAt.setValue(now())
+                this.edited_ = false
+                this.deleted_ = false
+            }
+            Message.tms.save(m)
+
+            conv.updatedAt.setValue(now())
+            Conversation.tms.save(conv)
+
+            // L'expéditeur a lu jusqu'à son propre message.
+            participation.lastReadAt.setValue(now())
+            ConversationParticipant.tms.save(participation)
+
+            messageJson(m, MessageReaction.tms.all())
+            }
+        }
+
+    fun editMessage(messageId: Long, text: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val m = Message.tms.all().firstOrNull { it._id_ == messageId }
+            ?: throw NgomaError("MESSAGE_NOT_FOUND")
+        if (refId(m.author) != currentUserId) throw NgomaError("FORBIDDEN")
+        if (text.trim().isEmpty() && fileValue(m.attachment) == null) throw NgomaError("EMPTY_MESSAGE")
+        m.text_ = text.trim()
+        m.edited_ = true
+        Message.tms.save(m)
+        messageJson(m, MessageReaction.tms.all())
+    }
+    }
+
+    fun deleteMessage(messageId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val m = Message.tms.all().firstOrNull { it._id_ == messageId }
+            ?: throw NgomaError("MESSAGE_NOT_FOUND")
+        if (refId(m.author) != currentUserId) throw NgomaError("FORBIDDEN")
+        // Suppression logique : le message reste en base pour les citations et les autres membres.
+        m.deleted_ = true
+        m.text_ = ""
+        m.attachment.clearValue()
+        Message.tms.save(m)
+        messageJson(m, MessageReaction.tms.all())
+    }
+    }
+
+    /** Bascule la réaction de l'utilisateur courant : même emoji = retrait, sinon remplacement. */
+    fun react(messageId: Long, emoji: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val me = currentUserId
+        val m = Message.tms.all().firstOrNull { it._id_ == messageId }
+            ?: throw NgomaError("MESSAGE_NOT_FOUND")
+        val author = User.tms.all().firstOrNull { it._id_ == me }
+            ?: throw NgomaError("NO_CURRENT_USER")
+        if (emoji.isBlank()) throw NgomaError("EMPTY_EMOJI")
+        val mine = MessageReaction.tms.all().firstOrNull {
+            refId(it.message) == messageId && refId(it.user) == me
+        }
+        if (mine != null) {
+            if (mine.emoji_ == emoji) MessageReaction.tms.delete(true, MessageReaction.tms.all().filter { refId(it.message) == messageId && refId(it.user) == me }) else {
+                mine.emoji_ = emoji
+                MessageReaction.tms.save(mine)
+            }
+        } else {
+            MessageReaction().apply {
+                this.message_ = m
+                this.user_ = author
+                this.emoji_ = emoji
+                this.createdAt.setValue(now())
+            }.also { MessageReaction.tms.save(it) }
+        }
+        messageJson(m, MessageReaction.tms.all())
+    }
+    }
+
+    fun markRead(conversationId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val me = currentUserId
+        val conv = Conversation.tms.all().firstOrNull { it._id_ == conversationId }
+            ?: throw NgomaError("CONVERSATION_NOT_FOUND")
+        val user = User.tms.all().firstOrNull { it._id_ == me }
+            ?: throw NgomaError("NO_CURRENT_USER")
+        val existing = ConversationParticipant.tms.all().firstOrNull {
+            refId(it.conversation) == conversationId && refId(it.user) == me
+        }
+        val p = existing ?: newParticipant(conv, user).also { ConversationParticipant.tms.save(it) }
+        p.lastReadAt.setValue(now())
+        ConversationParticipant.tms.save(p)
+        """{"ok":true}"""
+    }
+    }
+
+    fun setFlag(conversationId: Long, flag: String, value: Boolean, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        if (flag != "pinned" && flag != "muted" && flag != "archived") throw NgomaError("UNKNOWN_FLAG")
+        val conv = Conversation.tms.all().firstOrNull { it._id_ == conversationId }
+            ?: throw NgomaError("CONVERSATION_NOT_FOUND")
+        val user = User.tms.all().firstOrNull { it._id_ == currentUserId }
+            ?: throw NgomaError("NO_CURRENT_USER")
+        val existing = ConversationParticipant.tms.all().firstOrNull {
+            refId(it.conversation) == conversationId && refId(it.user) == currentUserId
+        }
+        val p = existing ?: newParticipant(conv, user).also { ConversationParticipant.tms.save(it) }
+        when (flag) {
+            "pinned" -> p.pinned_ = value
+            "muted" -> p.muted_ = value
+            "archived" -> p.archived_ = value
+        }
+        ConversationParticipant.tms.save(p)
+        """{"ok":true}"""
+    }
+    }
+
+    fun createConversation(title: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
         val c = Conversation().apply {
             this.title_ = title.trim().ifBlank { "Nouvelle conversation" }
             this.createdAt.setValue(now())
             this.updatedAt.setValue(now())
         }
-        c.isave()
-        if (currentUserId > 0) ensureParticipant(c._id_, currentUserId)
-        return c._id_.toDouble()
-    }
-
-    fun startConversationWith(userId: Long): Double {
-        val other = userById(userId) ?: return -1.0
-        for (c in allOf(Conversation.tms)) {
-            val members = allOf(ConversationParticipant.tms)
-                .filter { refId(it.conversation) == c._id_ }
-                .map { refId(it.user) }
-            if (members.size == 2 && currentUserId in members && userId in members) return c._id_.toDouble()
-        }
-        val id = createConversation(other.name_).toLong()
-        ensureParticipant(id, userId)
-        return id.toDouble()
-    }
-
-    fun conversations(): String {
-        val mine = participantsOfUser(currentUserId).map { refId(it.conversation) }.toSet()
-        val items = allOf(Conversation.tms)
-            .filter { it._id_ in mine }
-            .sortedByDescending { lastMessageOf(it._id_)?.let { m -> msOf(m.createdAt) } ?: 0.0 }
-            .joinToString(",") { conversationJson(it, currentUserId) }
-        return "[$items]"
-    }
-
-    fun messages(conversationId: Long): String =
-        messagesOf(conversationId).sortedBy { msOf(it.createdAt) }.joinToString(",") { messageJson(it) }
-            .let { "[$it]" }
-
-    fun send(conversationId: Long, text: String, replyToId: Long, attachment: String): String {
-        val conv = convById(conversationId) ?: return "{\"error\":\"CONVERSATION_NOT_FOUND\"}"
-        val author = userById(currentUserId) ?: return "{\"error\":\"NO_CURRENT_USER\"}"
-        ensureParticipant(conversationId, currentUserId)
-        val m = Message().apply {
-            this.conversation_ = conv
-            this.author_ = author
-            this.text_ = text.trim()
-            // FileField est facultatif : ne jamais lui donner une chaîne vide (isValid échouerait).
-            if (attachment.isNotBlank()) this.attachment.setValue(attachment.trim())
-            // RG7 : une réponse cite un message de la même conversation.
-            if (replyToId > 0) {
-                messageById(replyToId)
-                    ?.takeIf { refId(it.conversation) == conversationId }
-                    ?.let { this.replyTo_ = it }
+        Conversation.tms.save(c)
+        if (currentUserId > 0) {
+            User.tms.all().firstOrNull { it._id_ == currentUserId }?.let { me ->
+                newParticipant(c, me).also { ConversationParticipant.tms.save(it) }
             }
+        }
+        """{"id":${c._id_}}"""
+    }
+    }
+
+    fun startConversationWith(userId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val me = currentUserId
+        val other = User.tms.all().firstOrNull { it._id_ == userId }
+            ?: throw NgomaError("USER_NOT_FOUND")
+        // Réutilise la conversation à deux qui contient déjà les deux participants.
+        val participants = ConversationParticipant.tms.all()
+        for (c in Conversation.tms.all()) {
+            val members = participants.filter { refId(it.conversation) == c._id_ }.map { refId(it.user) }
+            if (members.size == 2 && me in members && userId in members) {
+                return@finish """{"id":${c._id_}}"""
+            }
+        }
+        val c = Conversation().apply {
+            this.title_ = other.name_
             this.createdAt.setValue(now())
-            this.edited_ = false
-            this.deleted_ = false
+            this.updatedAt.setValue(now())
         }
-        m.isave()
-        conv.updatedAt.setValue(now())
-        conv.isave()
-        markRead(conversationId)
-        return messageJson(m)
+        Conversation.tms.save(c)
+        User.tms.all().firstOrNull { it._id_ == me }
+            ?.let { newParticipant(c, it).also { p -> ConversationParticipant.tms.save(p) } }
+        newParticipant(c, other).also { ConversationParticipant.tms.save(it) }
+        """{"id":${c._id_}}"""
     }
-
-    fun editMessage(messageId: Long, text: String): Boolean {
-        val m = messageById(messageId) ?: return false
-        if (refId(m.author) != currentUserId) return false
-        m.text_ = text.trim()
-        m.edited_ = true
-        m.isave()
-        return true
-    }
-
-    fun deleteMessage(messageId: Long): Boolean {
-        val m = messageById(messageId) ?: return false
-        if (refId(m.author) != currentUserId) return false
-        m.deleted_ = true
-        m.text_ = ""
-        m.attachment.clearValue()
-        m.isave()
-        return true
-    }
-
-    /** Bascule la réaction de l'utilisateur courant : même emoji = retrait, sinon remplacement. */
-    fun react(messageId: Long, emoji: String): Boolean {
-        val m = messageById(messageId) ?: return false
-        val author = userById(currentUserId) ?: return false
-        val mine = reactionsOf(messageId).firstOrNull { refId(it.user) == currentUserId }
-        if (mine != null) {
-            if (mine.emoji_ == emoji) MessageReaction.tms.idelete(mine) else {
-                mine.emoji_ = emoji
-                mine.isave()
-            }
-            return true
-        }
-        MessageReaction().apply {
-            this.message_ = m
-            this.user_ = author
-            this.emoji_ = emoji
-            this.createdAt.setValue(now())
-        }.isave()
-        return true
-    }
-
-    fun markRead(conversationId: Long) {
-        if (convById(conversationId) == null) return
-        ensureParticipant(conversationId, currentUserId).let {
-            it.lastReadAt.setValue(now())
-            it.isave()
-        }
-    }
-
-    fun setFlag(conversationId: Long, flag: String, value: Boolean) {
-        if (convById(conversationId) == null) return
-        ensureParticipant(conversationId, currentUserId).let {
-            when (flag) {
-                "pinned" -> it.pinned_ = value
-                "muted" -> it.muted_ = value
-                "archived" -> it.archived_ = value
-            }
-            it.isave()
-        }
     }
 
     // ---------------------------------------------------------------- publications
 
-    fun posts(userId: Long): String {
-        val items = allOf(Post.tms)
+    fun posts(userId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val likes = PostLike.tms.all()
+        "[" + Post.tms.all()
             .filter { !it.deleted_ && (userId <= 0 || refId(it.author) == userId) }
             .sortedByDescending { msOf(it.createdAt) }
-            .joinToString(",") { postJson(it) }
-        return "[$items]"
+            .joinToString(",") { postJson(it, likes) } + "]"
+    }
     }
 
-    fun publish(caption: String, mediaPath: String, mediaType: String): String {
-        val author = userById(currentUserId) ?: return "{\"error\":\"NO_CURRENT_USER\"}"
+    fun publish(caption: String, mediaPath: String, mediaType: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val author = User.tms.all().firstOrNull { it._id_ == currentUserId }
+            ?: throw NgomaError("NO_CURRENT_USER")
+        val text = caption.trim()
+        if (text.isEmpty() && mediaPath.isBlank()) throw NgomaError("EMPTY_POST")
         val p = Post().apply {
             this.author_ = author
-            this.caption_ = caption.trim()
+            this.caption_ = text
             if (mediaPath.isNotBlank()) this.media.setValue(mediaPath)
             this.mediaType_ = if (mediaPath.isBlank()) "" else if (mediaType == "image") "image" else "video"
             this.createdAt.setValue(now())
             this.edited_ = false
             this.deleted_ = false
         }
-        p.isave()
-        return postJson(p)
+        Post.tms.save(p)
+        postJson(p, PostLike.tms.all())
+    }
     }
 
-    fun editPost(postId: Long, caption: String): Boolean {
-        val p = postById(postId) ?: return false
-        if (refId(p.author) != currentUserId) return false
+    fun editPost(postId: Long, caption: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val p = Post.tms.all().firstOrNull { it._id_ == postId } ?: throw NgomaError("POST_NOT_FOUND")
+        if (refId(p.author) != currentUserId) throw NgomaError("FORBIDDEN")
+        if (caption.trim().isEmpty() && fileValue(p.media) == null) throw NgomaError("EMPTY_POST")
         p.caption_ = caption.trim()
         p.edited_ = true
-        p.isave()
-        return true
+        Post.tms.save(p)
+        postJson(p, PostLike.tms.all())
+    }
     }
 
-    fun deletePost(postId: Long): Boolean {
-        val p = postById(postId) ?: return false
-        if (refId(p.author) != currentUserId) return false
+    fun deletePost(postId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val p = Post.tms.all().firstOrNull { it._id_ == postId } ?: throw NgomaError("POST_NOT_FOUND")
+        if (refId(p.author) != currentUserId) throw NgomaError("FORBIDDEN")
         p.deleted_ = true
-        p.isave()
-        return true
+        Post.tms.save(p)
+        """{"ok":true}"""
+    }
     }
 
-    fun togglePostLike(postId: Long) {
-        val p = postById(postId) ?: return
-        val author = userById(currentUserId) ?: return
-        val mine = likesOfPost(postId).firstOrNull { refId(it.user) == currentUserId }
-        if (mine != null) PostLike.tms.idelete(mine)
+    fun togglePostLike(postId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val me = currentUserId
+        val p = Post.tms.all().firstOrNull { it._id_ == postId } ?: throw NgomaError("POST_NOT_FOUND")
+        val author = User.tms.all().firstOrNull { it._id_ == me } ?: throw NgomaError("NO_CURRENT_USER")
+        val mine = PostLike.tms.all().firstOrNull { refId(it.post) == postId && refId(it.user) == me }
+        if (mine != null) PostLike.tms.delete(true, PostLike.tms.all().filter { refId(it.post) == postId && refId(it.user) == me })
         else PostLike().apply {
             this.post_ = p
             this.user_ = author
             this.createdAt.setValue(now())
-        }.isave()
+        }.also { PostLike.tms.save(it) }
+        postJson(p, PostLike.tms.all())
+    }
     }
 
-    fun comments(postId: Long): String =
-        commentsOf(postId).sortedBy { msOf(it.createdAt) }.joinToString(",") { commentJson(it) }
-            .let { "[$it]" }
+    fun comments(postId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val likes = CommentLike.tms.all()
+        "[" + Comment.tms.all()
+            .filter { refId(it.post) == postId }
+            .sortedBy { msOf(it.createdAt) }
+            .joinToString(",") { commentJson(it, likes) } + "]"
+    }
+    }
 
-    fun addComment(postId: Long, text: String, parentId: Long) {
-        val p = postById(postId) ?: return
-        val author = userById(currentUserId) ?: return
-        Comment().apply {
+    fun addComment(postId: Long, text: String, parentId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val p = Post.tms.all().firstOrNull { it._id_ == postId } ?: throw NgomaError("POST_NOT_FOUND")
+        val author = User.tms.all().firstOrNull { it._id_ == currentUserId }
+            ?: throw NgomaError("NO_CURRENT_USER")
+        if (text.trim().isEmpty()) throw NgomaError("EMPTY_COMMENT")
+        val comments = Comment.tms.all()
+        val c = Comment().apply {
             this.post_ = p
             this.author_ = author
             this.text_ = text.trim()
             // RG7 : une réponse reste dans la publication de son commentaire parent.
             if (parentId > 0) {
-                commentById(parentId)
-                    ?.takeIf { refId(it.post) == postId }
+                comments.firstOrNull { it._id_ == parentId && refId(it.post) == postId }
                     ?.let { this.parent_ = it }
             }
             this.createdAt.setValue(now())
             this.edited_ = false
             this.deleted_ = false
-        }.isave()
+        }
+        Comment.tms.save(c)
+        commentJson(c, CommentLike.tms.all())
+    }
     }
 
-    fun editComment(commentId: Long, text: String): Boolean {
-        val c = commentById(commentId) ?: return false
-        if (refId(c.author) != currentUserId) return false
+    fun editComment(commentId: Long, text: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val c = Comment.tms.all().firstOrNull { it._id_ == commentId }
+            ?: throw NgomaError("COMMENT_NOT_FOUND")
+        if (refId(c.author) != currentUserId) throw NgomaError("FORBIDDEN")
+        if (text.trim().isEmpty()) throw NgomaError("EMPTY_COMMENT")
         c.text_ = text.trim()
         c.edited_ = true
-        c.isave()
-        return true
+        Comment.tms.save(c)
+        commentJson(c, CommentLike.tms.all())
+    }
     }
 
-    fun deleteComment(commentId: Long): Boolean {
-        val c = commentById(commentId) ?: return false
-        if (refId(c.author) != currentUserId) return false
+    fun deleteComment(commentId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val c = Comment.tms.all().firstOrNull { it._id_ == commentId }
+            ?: throw NgomaError("COMMENT_NOT_FOUND")
+        if (refId(c.author) != currentUserId) throw NgomaError("FORBIDDEN")
         c.deleted_ = true
         c.text_ = ""
-        c.isave()
-        return true
+        Comment.tms.save(c)
+        commentJson(c, CommentLike.tms.all())
+    }
     }
 
-    fun toggleCommentLike(commentId: Long) {
-        val c = commentById(commentId) ?: return
-        val author = userById(currentUserId) ?: return
-        val mine = likesOfComment(commentId).firstOrNull { refId(it.user) == currentUserId }
-        if (mine != null) CommentLike.tms.idelete(mine)
+    fun toggleCommentLike(commentId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val me = currentUserId
+        val c = Comment.tms.all().firstOrNull { it._id_ == commentId }
+            ?: throw NgomaError("COMMENT_NOT_FOUND")
+        val author = User.tms.all().firstOrNull { it._id_ == me } ?: throw NgomaError("NO_CURRENT_USER")
+        val mine = CommentLike.tms.all().firstOrNull { refId(it.comment) == commentId && refId(it.user) == me }
+        if (mine != null) CommentLike.tms.delete(true, CommentLike.tms.all().filter { refId(it.comment) == commentId && refId(it.user) == me })
         else CommentLike().apply {
             this.comment_ = c
             this.user_ = author
             this.createdAt.setValue(now())
-        }.isave()
+        }.also { CommentLike.tms.save(it) }
+        commentJson(c, CommentLike.tms.all())
+    }
+    }
+
+    // ---------------------------------------------------------------- notes (démo TModeler)
+
+    fun createNote(title: String, content: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val note = Note().apply {
+            this.title_ = title
+            this.content_ = content
+        }
+        Note.tms.save(note)
+        """{"id":${note._id_}}"""
+    }
+    }
+
+    fun noteCount(reply: (String) -> Unit) = TGate.data {
+        finish(reply) { """{"count":${Note.tms.all().size}}""" }
     }
 
     // ---------------------------------------------------------------- fichiers (TFile)
+    //
+    // Le système de fichiers virtuel TModeler n'est pas la base : pas de TGate ici. Ces fonctions sont
+    // appelées uniquement depuis le thread principal (appels JS synchrones).
 
     fun stageFile(path: String, base64: String, append: Boolean): Boolean = try {
-        val f = TFile(path)
-        f.writeBytes(Base64.decode(base64), append)
+        TFile(path).writeBytes(Base64.decode(base64), append)
         true
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        println("NGoma stageFile: ${t.message ?: t}")
         false
     }
 
     fun readFileBase64(path: String): String = try {
         val f = TFile(path)
         if (!f.exists()) "" else Base64.encode(f.readBytes())
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        println("NGoma readFileBase64: ${t.message ?: t}")
         ""
     }
 
     fun discardFile(path: String): Boolean = try {
         TFile(path).delete()
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        println("NGoma discardFile: ${t.message ?: t}")
         false
     }
 
     fun fileExists(path: String): Boolean = try {
         TFile(path).exists()
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
         false
-    }
-
-    // ---------------------------------------------------------------- jeu de démonstration
-
-    private fun seedDemo() {
-        val names = listOf("Moi", "Awa Traoré", "Kofi Mensah", "Fatou Diop", "Moussa Keita", "Aïcha Bello")
-        val bios = listOf(
-            "Bienvenue sur NGoma.", "Développeuse mobile, Bamako.", "Design et vidéo, Accra.",
-            "Étudiante en informatique, Dakar.", "Cybersécurité.", "Passionnée de musique et de code.",
-        )
-        val users = names.mapIndexed { i, name ->
-            User().apply {
-                this.name_ = name
-                this.identifier_ = if (i == 0) "demo@ngoma" else "${name.lowercase().replace(' ', '.')}@ngoma"
-                this.passwordHash_ = DEMO_PASSWORD_HASH
-                this.bio_ = bios[i]
-                this.joinedAt.setValue(agoMs((30 - i * 5) * 86_400_000L))
-            }.also { it.isave() }
-        }
-        currentUserId = users[0]._id_
-        val me = users[0]
-
-        fun conv(title: String, members: List<User>): Conversation = Conversation().apply outer@{
-            this.title_ = title
-            this.createdAt.setValue(agoMs(86_400_000L))
-            this.updatedAt.setValue(now())
-            this.isave()
-            members.forEach { u ->
-                ConversationParticipant().apply {
-                    this.conversation_ = this@outer
-                    this.user_ = u
-                    this.joinedAt.setValue(agoMs(86_400_000L))
-                }.isave()
-            }
-        }
-
-        val c1 = conv("Awa Traoré", listOf(me, users[1]))
-        val c2 = conv("Équipe NGoma", listOf(me, users[1], users[2], users[3]))
-        val c3 = conv("Kofi Mensah", listOf(me, users[2]))
-        val c4 = conv("Fatou Diop", listOf(me, users[3]))
-
-        fun msg(c: Conversation, author: User, text: String, msAgo: Long) = Message().apply {
-            this.conversation_ = c
-            this.author_ = author
-            this.text_ = text
-            this.createdAt.setValue(agoMs(msAgo))
-            this.isave()
-        }
-
-        msg(c1, users[1], "Salut ! Tu as vu le nouveau projet ?", 3_600_000)
-        msg(c1, users[1], "On commence demain matin.", 3_500_000)
-        msg(c2, users[2], "Bienvenue dans l'équipe NGoma.", 86_400_000)
-        msg(c2, me, "Merci, content d'être là !", 86_000_000)
-        msg(c3, users[2], "Tu peux m'envoyer le rapport ?", 7_200_000)
-        msg(c4, users[3], "Bonne journée à tous.", 172_800_000)
-        // Les messages des autres sont non lus : dernière lecture avant eux.
-        ensureParticipant(c1._id_, me._id_).let { it.lastReadAt.setValue(agoMs(3_700_000L)); it.isave() }
-        ensureParticipant(c3._id_, me._id_).let { it.lastReadAt.setValue(agoMs(7_300_000L)); it.isave() }
-
-        val captions = listOf(
-            "Ma première application de messagerie, étape par étape ✨",
-            "Un petit tour dans les coulisses de notre équipe 🎬",
-            "Astuce du jour : tester chaque écran avant de le montrer.",
-            "Pourquoi on chiffre les messages ? Explication en 30 secondes.",
-            "Bienvenue sur NGoma 👋",
-        )
-        val posts = captions.mapIndexed { i, text ->
-            Post().apply {
-                this.author_ = users[i + 1]
-                this.caption_ = text
-                this.mediaType_ = ""
-                this.createdAt.setValue(agoMs((i + 1) * 7_200_000L))
-                this.isave()
-            }
-        }
-        val likeSets = listOf(listOf(2, 3, 4), listOf(1), listOf(1, 2, 4), emptyList(), listOf(1, 2))
-        posts.forEachIndexed { i, p ->
-            likeSets[i].forEach { idx ->
-                PostLike().apply {
-                    this.post_ = p
-                    this.user_ = users[idx]
-                    this.createdAt.setValue(now())
-                }.isave()
-            }
-        }
-        fun comment(p: Post, author: User, text: String, msAgo: Long, parent: Comment? = null) = Comment().apply {
-            this.post_ = p
-            this.author_ = author
-            this.text_ = text
-            if (parent != null) this.parent_ = parent
-            this.createdAt.setValue(agoMs(msAgo))
-            this.isave()
-        }
-        val first = posts[0]
-        val c1st = comment(first, users[2], "Bravo, très clair !", 3_000_000)
-        comment(first, users[3], "Merci pour le partage 🙏", 2_800_000)
-        comment(first, users[1], "Merci Kofi !", 2_500_000, c1st)
     }
 }
 
 // ---------------------------------------------------------------- exports JS
+//
+// Contrat : chaque opération asynchrone reçoit un callback `(String) -> Unit` appelé UNE fois, depuis
+// le bloc TGate.data, avec le JSON du résultat (ou {"error":"CODE"}).
 
 @JsExport @JsName("ngomaInit")
-fun ngomaInit(dbName: String): Boolean = try { NGomaBridge.init(dbName) } catch (_: Throwable) { false }
+fun ngomaInit(dbName: String): Boolean = try {
+    NGomaBridge.init(dbName)
+} catch (t: Throwable) {
+    println("NGoma init: ${t.message ?: t}")
+    false
+}
 
 @JsExport @JsName("ngomaSetCurrentUser")
 fun ngomaSetCurrentUser(id: Double) { NGomaBridge.currentUserId = id.toLong() }
@@ -651,92 +869,109 @@ fun ngomaSetCurrentUser(id: Double) { NGomaBridge.currentUserId = id.toLong() }
 fun ngomaCurrentUserId(): Double = NGomaBridge.currentUserId.toDouble()
 
 @JsExport @JsName("ngomaRegister")
-fun ngomaRegister(name: String, identifier: String, passwordHash: String): String = NGomaBridge.register(name, identifier, passwordHash)
+fun ngomaRegister(name: String, identifier: String, passwordHash: String, done: (String) -> Unit) =
+    NGomaBridge.register(name, identifier, passwordHash, done)
 
 @JsExport @JsName("ngomaLogin")
-fun ngomaLogin(identifier: String, passwordHash: String): String = NGomaBridge.login(identifier, passwordHash)
+fun ngomaLogin(identifier: String, passwordHash: String, done: (String) -> Unit) =
+    NGomaBridge.login(identifier, passwordHash, done)
 
 @JsExport @JsName("ngomaLogout")
 fun ngomaLogout() { NGomaBridge.currentUserId = -1L }
 
 @JsExport @JsName("ngomaUsers")
-fun ngomaUsers(query: String): String = NGomaBridge.users(query)
+fun ngomaUsers(query: String, done: (String) -> Unit) = NGomaBridge.users(query, done)
 
 @JsExport @JsName("ngomaUser")
-fun ngomaUser(id: Double): String = NGomaBridge.user(id.toLong())
+fun ngomaUser(id: Double, done: (String) -> Unit) = NGomaBridge.user(id.toLong(), done)
 
 @JsExport @JsName("ngomaUpdateProfile")
-fun ngomaUpdateProfile(name: String, bio: String): String = NGomaBridge.updateProfile(name, bio)
+fun ngomaUpdateProfile(name: String, bio: String, done: (String) -> Unit) =
+    NGomaBridge.updateProfile(name, bio, done)
 
 @JsExport @JsName("ngomaDeleteAccount")
-fun ngomaDeleteAccount(): Boolean = NGomaBridge.deleteAccount()
+fun ngomaDeleteAccount(done: (String) -> Unit) = NGomaBridge.deleteAccount(done)
 
 @JsExport @JsName("ngomaConversations")
-fun ngomaConversations(): String = NGomaBridge.conversations()
+fun ngomaConversations(done: (String) -> Unit) = NGomaBridge.conversations(done)
 
 @JsExport @JsName("ngomaMessages")
-fun ngomaMessages(conversationId: Double): String = NGomaBridge.messages(conversationId.toLong())
+fun ngomaMessages(conversationId: Double, done: (String) -> Unit) =
+    NGomaBridge.messages(conversationId.toLong(), done)
 
 @JsExport @JsName("ngomaSend")
-fun ngomaSend(conversationId: Double, text: String, replyToId: Double, attachment: String): String =
-    NGomaBridge.send(conversationId.toLong(), text, replyToId.toLong(), attachment)
+fun ngomaSend(conversationId: Double, text: String, replyToId: Double, attachment: String, done: (String) -> Unit) =
+    NGomaBridge.send(conversationId.toLong(), text, replyToId.toLong(), attachment, done)
 
 @JsExport @JsName("ngomaEditMessage")
-fun ngomaEditMessage(messageId: Double, text: String): Boolean = NGomaBridge.editMessage(messageId.toLong(), text)
+fun ngomaEditMessage(messageId: Double, text: String, done: (String) -> Unit) =
+    NGomaBridge.editMessage(messageId.toLong(), text, done)
 
 @JsExport @JsName("ngomaDeleteMessage")
-fun ngomaDeleteMessage(messageId: Double): Boolean = NGomaBridge.deleteMessage(messageId.toLong())
+fun ngomaDeleteMessage(messageId: Double, done: (String) -> Unit) =
+    NGomaBridge.deleteMessage(messageId.toLong(), done)
 
 @JsExport @JsName("ngomaReact")
-fun ngomaReact(messageId: Double, emoji: String): Boolean = NGomaBridge.react(messageId.toLong(), emoji)
+fun ngomaReact(messageId: Double, emoji: String, done: (String) -> Unit) =
+    NGomaBridge.react(messageId.toLong(), emoji, done)
 
 @JsExport @JsName("ngomaMarkRead")
-fun ngomaMarkRead(conversationId: Double) = NGomaBridge.markRead(conversationId.toLong())
+fun ngomaMarkRead(conversationId: Double, done: (String) -> Unit) =
+    NGomaBridge.markRead(conversationId.toLong(), done)
 
 @JsExport @JsName("ngomaSetFlag")
-fun ngomaSetFlag(conversationId: Double, flag: String, value: Boolean) =
-    NGomaBridge.setFlag(conversationId.toLong(), flag, value)
+fun ngomaSetFlag(conversationId: Double, flag: String, value: Boolean, done: (String) -> Unit) =
+    NGomaBridge.setFlag(conversationId.toLong(), flag, value, done)
 
 @JsExport @JsName("ngomaCreateConversation")
-fun ngomaCreateConversation(title: String): Double = NGomaBridge.createConversation(title)
+fun ngomaCreateConversation(title: String, done: (String) -> Unit) =
+    NGomaBridge.createConversation(title, done)
 
 @JsExport @JsName("ngomaStartConversationWith")
-fun ngomaStartConversationWith(userId: Double): Double = NGomaBridge.startConversationWith(userId.toLong())
+fun ngomaStartConversationWith(userId: Double, done: (String) -> Unit) =
+    NGomaBridge.startConversationWith(userId.toLong(), done)
 
 @JsExport @JsName("ngomaPosts")
-fun ngomaPosts(userId: Double): String = NGomaBridge.posts(userId.toLong())
+fun ngomaPosts(userId: Double, done: (String) -> Unit) = NGomaBridge.posts(userId.toLong(), done)
 
 @JsExport @JsName("ngomaPublish")
-fun ngomaPublish(caption: String, mediaPath: String, mediaType: String): String =
-    NGomaBridge.publish(caption, mediaPath, mediaType)
+fun ngomaPublish(caption: String, mediaPath: String, mediaType: String, done: (String) -> Unit) =
+    NGomaBridge.publish(caption, mediaPath, mediaType, done)
 
 @JsExport @JsName("ngomaEditPost")
-fun ngomaEditPost(postId: Double, caption: String): Boolean = NGomaBridge.editPost(postId.toLong(), caption)
+fun ngomaEditPost(postId: Double, caption: String, done: (String) -> Unit) =
+    NGomaBridge.editPost(postId.toLong(), caption, done)
 
 @JsExport @JsName("ngomaDeletePost")
-fun ngomaDeletePost(postId: Double): Boolean = NGomaBridge.deletePost(postId.toLong())
+fun ngomaDeletePost(postId: Double, done: (String) -> Unit) =
+    NGomaBridge.deletePost(postId.toLong(), done)
 
 @JsExport @JsName("ngomaTogglePostLike")
-fun ngomaTogglePostLike(postId: Double) = NGomaBridge.togglePostLike(postId.toLong())
+fun ngomaTogglePostLike(postId: Double, done: (String) -> Unit) =
+    NGomaBridge.togglePostLike(postId.toLong(), done)
 
 @JsExport @JsName("ngomaComments")
-fun ngomaComments(postId: Double): String = NGomaBridge.comments(postId.toLong())
+fun ngomaComments(postId: Double, done: (String) -> Unit) = NGomaBridge.comments(postId.toLong(), done)
 
 @JsExport @JsName("ngomaAddComment")
-fun ngomaAddComment(postId: Double, text: String, parentId: Double) =
-    NGomaBridge.addComment(postId.toLong(), text, parentId.toLong())
+fun ngomaAddComment(postId: Double, text: String, parentId: Double, done: (String) -> Unit) =
+    NGomaBridge.addComment(postId.toLong(), text, parentId.toLong(), done)
 
 @JsExport @JsName("ngomaEditComment")
-fun ngomaEditComment(commentId: Double, text: String): Boolean = NGomaBridge.editComment(commentId.toLong(), text)
+fun ngomaEditComment(commentId: Double, text: String, done: (String) -> Unit) =
+    NGomaBridge.editComment(commentId.toLong(), text, done)
 
 @JsExport @JsName("ngomaDeleteComment")
-fun ngomaDeleteComment(commentId: Double): Boolean = NGomaBridge.deleteComment(commentId.toLong())
+fun ngomaDeleteComment(commentId: Double, done: (String) -> Unit) =
+    NGomaBridge.deleteComment(commentId.toLong(), done)
 
 @JsExport @JsName("ngomaToggleCommentLike")
-fun ngomaToggleCommentLike(commentId: Double) = NGomaBridge.toggleCommentLike(commentId.toLong())
+fun ngomaToggleCommentLike(commentId: Double, done: (String) -> Unit) =
+    NGomaBridge.toggleCommentLike(commentId.toLong(), done)
 
 @JsExport @JsName("ngomaStageFile")
-fun ngomaStageFile(path: String, base64: String, append: Boolean): Boolean = NGomaBridge.stageFile(path, base64, append)
+fun ngomaStageFile(path: String, base64: String, append: Boolean): Boolean =
+    NGomaBridge.stageFile(path, base64, append)
 
 @JsExport @JsName("ngomaReadFileBase64")
 fun ngomaReadFileBase64(path: String): String = NGomaBridge.readFileBase64(path)
@@ -749,18 +984,8 @@ fun ngomaFileExists(path: String): Boolean = NGomaBridge.fileExists(path)
 
 // Conservés pour compatibilité avec src/lib/tm.ts et l'écran de démonstration Note.
 @JsExport @JsName("ngomaCreateNote")
-fun ngomaCreateNote(title: String, content: String): Double {
-    val note = ai.tambo.foundation.ngoma.models.Note().apply {
-        this.title_ = title
-        this.content_ = content
-    }
-    note.isave()
-    return note._id_.toDouble()
-}
+fun ngomaCreateNote(title: String, content: String, done: (String) -> Unit) =
+    NGomaBridge.createNote(title, content, done)
 
 @JsExport @JsName("ngomaNoteCount")
-fun ngomaNoteCount(): Double = NGomaBridge.run {
-    ai.tambo.tmodeler.ms.Tms(ai.tambo.foundation.ngoma.models.Note::class).let { tms ->
-        tms.with(tms.lambda).lazy().filter().coreBuild().size.toDouble()
-    }
-}
+fun ngomaNoteCount(done: (String) -> Unit) = NGomaBridge.noteCount(done)

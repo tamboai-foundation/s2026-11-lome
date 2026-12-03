@@ -46,19 +46,20 @@ export class AccountBridgeMock implements AccountBridge {
   }
 
   // Gestion des utilisateurs (M1 SI, module 1)
-  users(query = '') {
+  async users(query = ''): Promise<User[]> {
     const all = this.me ? [this.me, ...OTHERS] : OTHERS
     const q = query.trim().toLowerCase()
     return all.filter((u) => !q || u.name.toLowerCase().includes(q) || (u.bio ?? '').toLowerCase().includes(q))
   }
-  user(id: number) {
-    return this.users().find((u) => u.id === id)
+  async user(id: number): Promise<User | undefined> {
+    return (await this.users()).find((u) => u.id === id)
   }
-  updateProfile(patch: { name?: string; bio?: string }) {
-    if (!this.me) return
+  async updateProfile(patch: { name?: string; bio?: string }): Promise<User | null> {
+    if (!this.me) return null
     this.me = { ...this.me, ...patch, name: (patch.name ?? this.me.name).trim() || this.me.name }
     localStorage.setItem(SESSION_KEY, JSON.stringify(this.me))
     this.emit()
+    return this.me
   }
   async deleteAccount() {
     await this.logout()
@@ -102,22 +103,23 @@ export class MessagingBridgeMock implements MessagingBridge {
     return () => this.listeners.delete(listener)
   }
 
-  conversations() {
+  async conversations(): Promise<Conversation[]> {
     return this.convs
   }
-  messages(conversationId: number) {
+  async messages(conversationId: number): Promise<Message[]> {
     return this.msgs.filter((m) => m.conversationId === conversationId)
   }
-  lastMessage(conversationId: number) {
-    return [...this.messages(conversationId)].reverse().find((m) => !m.deleted)
+  async lastMessage(conversationId: number): Promise<Message | undefined> {
+    return [...(await this.messages(conversationId))].reverse().find((m) => !m.deleted)
   }
 
-  send(conversationId: number, text: string, opts?: { replyToId?: number; attachment?: File | string }) {
+  async send(conversationId: number, text: string, opts?: { replyToId?: number; attachment?: File | string }): Promise<Message> {
     const attachment = opts?.attachment instanceof File ? opts.attachment.name : opts?.attachment
-    this.msgs.push({
+    const message: Message = {
       id: this.nextId++, conversationId, authorId: ME, text, time: Date.now(),
       replyToId: opts?.replyToId, attachment, reactions: {},
-    })
+    }
+    this.msgs.push(message)
     this.emit()
     // Réponse simulée d'un interlocuteur
     setTimeout(() => {
@@ -125,43 +127,45 @@ export class MessagingBridgeMock implements MessagingBridge {
       this.convs = this.convs.map((c) => (c.id === conversationId ? { ...c, unread: c.unread + 1 } : c))
       this.emit()
     }, 1500)
+    return message
   }
 
-  private patch(id: number, f: (m: Message) => Message) {
+  private patch(id: number, f: (m: Message) => Message): Message {
     this.msgs = this.msgs.map((m) => (m.id === id ? f(m) : m))
     this.emit()
+    return this.msgs.find((m) => m.id === id)!
   }
-  edit(id: number, text: string) {
-    this.patch(id, (m) => ({ ...m, text, edited: true }))
+  async edit(id: number, text: string): Promise<Message> {
+    return this.patch(id, (m) => ({ ...m, text, edited: true }))
   }
-  remove(id: number) {
-    this.patch(id, (m) => ({ ...m, deleted: true, text: '', attachment: undefined }))
+  async remove(id: number): Promise<Message> {
+    return this.patch(id, (m) => ({ ...m, deleted: true, text: '', attachment: undefined }))
   }
-  react(id: number, emoji: string) {
-    this.patch(id, (m) => ({ ...m, reactions: { ...m.reactions, [emoji]: (m.reactions[emoji] ?? 0) + 1 } }))
+  async react(id: number, emoji: string): Promise<Message> {
+    return this.patch(id, (m) => ({ ...m, reactions: { ...m.reactions, [emoji]: (m.reactions[emoji] ?? 0) + 1 } }))
   }
 
   private patchConv(id: number, f: (c: Conversation) => Conversation) {
     this.convs = this.convs.map((c) => (c.id === id ? f(c) : c))
     this.emit()
   }
-  markRead(id: number) {
+  async markRead(id: number): Promise<void> {
     if (this.convs.find((c) => c.id === id)?.unread) this.patchConv(id, (c) => ({ ...c, unread: 0 }))
   }
-  setPinned(id: number, value: boolean) {
+  async setPinned(id: number, value: boolean): Promise<void> {
     this.patchConv(id, (c) => ({ ...c, pinned: value }))
   }
-  setMuted(id: number, value: boolean) {
+  async setMuted(id: number, value: boolean): Promise<void> {
     this.patchConv(id, (c) => ({ ...c, muted: value }))
   }
-  setArchived(id: number, value: boolean) {
+  async setArchived(id: number, value: boolean): Promise<void> {
     this.patchConv(id, (c) => ({ ...c, archived: value }))
   }
-  createConversation(title: string) {
+  createConversation(title: string, user?: User): Promise<number> {
     const id = Math.max(0, ...this.convs.map((c) => c.id)) + 1
-    this.convs = [...this.convs, { id, title, unread: 0, pinned: false, muted: false, archived: false }]
+    this.convs = [...this.convs, { id, title: user?.name ?? title, unread: 0, pinned: false, muted: false, archived: false }]
     this.emit()
-    return id
+    return Promise.resolve(id)
   }
 }
 
@@ -199,11 +203,11 @@ export class VideoBridgeMock implements VideoBridge {
     return () => this.listeners.delete(listener)
   }
 
-  posts() {
+  async posts(): Promise<Post[]> {
     return [...this.items].sort((a, b) => b.time - a.time)
   }
-  userPosts(userId: number) {
-    return this.posts().filter((p) => p.authorId === userId)
+  async userPosts(userId: number): Promise<Post[]> {
+    return (await this.posts()).filter((p) => p.authorId === userId)
   }
   async publish(input: { caption: string; file?: File }): Promise<Post> {
     const post: Post = {
@@ -216,40 +220,44 @@ export class VideoBridgeMock implements VideoBridge {
     this.emit()
     return post
   }
-  private patchPost(id: number, f: (p: Post) => Post) {
+  private patchPost(id: number, f: (p: Post) => Post): Post {
     this.items = this.items.map((p) => (p.id === id ? f(p) : p))
     this.emit()
+    return this.items.find((p) => p.id === id)!
   }
-  editPost(postId: number, caption: string) {
-    this.patchPost(postId, (p) => ({ ...p, caption: caption.trim(), edited: true }))
+  async editPost(postId: number, caption: string): Promise<Post> {
+    return this.patchPost(postId, (p) => ({ ...p, caption: caption.trim(), edited: true }))
   }
-  removePost(postId: number) {
+  async removePost(postId: number): Promise<Post | null> {
     this.items = this.items.filter((p) => p.id !== postId)
     this.notes = this.notes.filter((c) => c.postId !== postId)
     this.emit()
+    return null
   }
-  toggleLike(postId: number) {
-    this.patchPost(postId, (p) => ({ ...p, likes: p.likes.includes(ME) ? p.likes.filter((u) => u !== ME) : [...p.likes, ME] }))
+  async toggleLike(postId: number): Promise<Post> {
+    return this.patchPost(postId, (p) => ({ ...p, likes: p.likes.includes(ME) ? p.likes.filter((u) => u !== ME) : [...p.likes, ME] }))
   }
 
-  comments(postId: number) {
+  async comments(postId: number): Promise<PostComment[]> {
     return this.notes.filter((c) => c.postId === postId).sort((a, b) => a.time - b.time)
   }
-  addComment(postId: number, text: string, parentId?: number) {
-    this.addNote(postId, ME, text.trim(), Date.now(), parentId)
+  async addComment(postId: number, text: string, parentId?: number): Promise<PostComment> {
+    const id = this.addNote(postId, ME, text.trim(), Date.now(), parentId)
     this.emit()
+    return this.notes.find((c) => c.id === id)!
   }
-  private patchNote(id: number, f: (c: PostComment) => PostComment) {
+  private patchNote(id: number, f: (c: PostComment) => PostComment): PostComment {
     this.notes = this.notes.map((c) => (c.id === id ? f(c) : c))
     this.emit()
+    return this.notes.find((c) => c.id === id)!
   }
-  editComment(commentId: number, text: string) {
-    this.patchNote(commentId, (c) => ({ ...c, text: text.trim(), edited: true }))
+  async editComment(commentId: number, text: string): Promise<PostComment> {
+    return this.patchNote(commentId, (c) => ({ ...c, text: text.trim(), edited: true }))
   }
-  removeComment(commentId: number) {
-    this.patchNote(commentId, (c) => ({ ...c, deleted: true, text: '' }))
+  async removeComment(commentId: number): Promise<PostComment> {
+    return this.patchNote(commentId, (c) => ({ ...c, deleted: true, text: '' }))
   }
-  toggleCommentLike(commentId: number) {
-    this.patchNote(commentId, (c) => ({ ...c, likes: c.likes.includes(ME) ? c.likes.filter((u) => u !== ME) : [...c.likes, ME] }))
+  async toggleCommentLike(commentId: number): Promise<PostComment> {
+    return this.patchNote(commentId, (c) => ({ ...c, likes: c.likes.includes(ME) ? c.likes.filter((u) => u !== ME) : [...c.likes, ME] }))
   }
 }

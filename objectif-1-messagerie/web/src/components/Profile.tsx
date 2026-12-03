@@ -1,26 +1,48 @@
-import { useState } from 'react'
-import { accountBridge, videoBridge, ME } from '../lib/bridge'
+import { useEffect, useState } from 'react'
+import { accountBridge, videoBridge, live, ME } from '../lib/bridge'
 import { Avatar, useBridge } from './Home'
 import { PostMiniature } from './VideoFeed'
 
 /** Mon profil (M1 SI, module 1) : modifier mon nom et ma description, voir mes vidéos, me déconnecter, supprimer mon compte. */
 export default function Profile({ onLogout, onDeleted }: { onLogout: () => void; onDeleted: () => void }) {
-  const me = useBridge(accountBridge, () => accountBridge.user(ME))
-  const posts = useBridge(videoBridge, () => videoBridge.userPosts(ME))
+  const me = useBridge(accountBridge, () => live.account.user(ME))
+  const posts = useBridge(videoBridge, () => live.video.userPosts(ME))
   const [name, setName] = useState(me?.name ?? '')
   const [bio, setBio] = useState(me?.bio ?? '')
   const [saved, setSaved] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
   const input = 'w-full rounded-xl border border-hairline px-4 py-3 text-sm outline-none focus:border-brand focus:ring-2 focus:ring-brand/20'
 
-  function save() {
-    accountBridge.updateProfile({ name, bio })
-    setSaved(true)
-    setTimeout(() => setSaved(false), 1500)
+  // Le profil arrive de façon asynchrone : on remplit les champs dès qu'il est disponible.
+  useEffect(() => {
+    if (!me) return
+    setName(me.name)
+    setBio(me.bio ?? '')
+  }, [me?.id, me?.name, me?.bio])
+
+  async function save() {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await accountBridge.updateProfile({ name, bio })
+      setSaved(true)
+      setTimeout(() => setSaved(false), 1500)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Enregistrement impossible')
+    } finally {
+      setBusy(false)
+    }
   }
   async function remove() {
     if (!window.confirm('Supprimer définitivement votre compte ?')) return
-    await accountBridge.deleteAccount()
-    onDeleted()
+    try {
+      await accountBridge.deleteAccount()
+      onDeleted()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Suppression impossible')
+    }
   }
 
   if (!me) return null
@@ -39,7 +61,8 @@ export default function Profile({ onLogout, onDeleted }: { onLogout: () => void;
           <input className={input} value={name} onChange={(e) => setName(e.target.value)} />
           <label className="text-sm font-semibold">Description</label>
           <textarea className={input} rows={3} value={bio} onChange={(e) => setBio(e.target.value)} placeholder="Parlez de vous en quelques mots" />
-          <button className="rounded-xl bg-brand hover:bg-brand-dark text-white font-semibold py-3" onClick={save}>
+          {error && <p className="text-sm text-negative">{error}</p>}
+          <button disabled={busy} className="rounded-xl bg-brand hover:bg-brand-dark text-white font-semibold py-3 disabled:opacity-60" onClick={save}>
             {saved ? 'Enregistré ✓' : 'Enregistrer'}
           </button>
         </div>

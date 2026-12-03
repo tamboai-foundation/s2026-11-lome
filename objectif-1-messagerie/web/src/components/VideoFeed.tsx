@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { accountBridge, videoBridge, ME, type Post, type PostComment } from '../lib/bridge'
+import { accountBridge, videoBridge, live, ME, type Post, type PostComment } from '../lib/bridge'
 import { Avatar, useBridge } from './Home'
 
 const GRADIENTS = [
@@ -18,7 +18,7 @@ export function timeAgo(t: number) {
   return `il y a ${Math.round(s / 86400)} j`
 }
 
-const authorName = (id: number) => accountBridge.user(id)?.name ?? 'Utilisateur'
+const authorName = (id: number) => live.account.user(id)?.name ?? 'Utilisateur'
 
 /** Photo ou vidéo de la publication ; sans média (légende seule), une carte colorée avec la légende. */
 function PostMedia({ post, active }: { post: Post; active: boolean }) {
@@ -59,10 +59,11 @@ export function PostMiniature({ post }: { post: Post }) {
 /** Fil de vidéos façon TikTok (M1 SI, module 3) : défilement vertical, publier, aimer, commenter, modifier et supprimer ses vidéos. */
 export default function VideoFeed() {
   const [mineOnly, setMineOnly] = useState(false)
-  const posts = useBridge(videoBridge, () => (mineOnly ? videoBridge.userPosts(ME) : videoBridge.posts()))
+  const posts = useBridge(videoBridge, () => (mineOnly ? live.video.userPosts(ME) : live.video.posts()))
   const [commentsFor, setCommentsFor] = useState<number | null>(null)
   const [publishing, setPublishing] = useState(false)
   const [activeId, setActiveId] = useState<number | null>(null)
+  const [error, setError] = useState('')
   const root = useRef<HTMLDivElement>(null)
 
   // La vidéo visible (au moins 60 % de l'écran) est lue, les autres sont en pause.
@@ -87,6 +88,8 @@ export default function VideoFeed() {
         <button className="absolute right-3 rounded-full bg-brand px-4 py-1.5 text-sm font-bold" onClick={() => setPublishing(true)}>+ Publier</button>
       </div>
 
+      {error && <p className="absolute top-16 inset-x-0 z-30 mx-auto w-fit rounded-full bg-white/95 text-negative text-sm px-4 py-2">{error}</p>}
+
       <div ref={root} className="h-full overflow-y-scroll snap-y snap-mandatory">
         {posts.length === 0 && (
           <div className="h-full flex flex-col items-center justify-center gap-3 text-white/80">
@@ -95,30 +98,41 @@ export default function VideoFeed() {
           </div>
         )}
         {posts.map((p) => (
-          <PostCard key={p.id} post={p} active={p.id === activeId} onComments={() => setCommentsFor(p.id)} />
+          <PostCard key={p.id} post={p} active={p.id === activeId} onComments={() => setCommentsFor(p.id)} onError={setError} />
         ))}
       </div>
 
-      {commentsFor != null && <CommentsSheet postId={commentsFor} onClose={() => setCommentsFor(null)} />}
-      {publishing && <PublishDialog onClose={() => setPublishing(false)} onDone={() => { setPublishing(false); setMineOnly(false); root.current?.scrollTo({ top: 0 }) }} />}
+      {commentsFor != null && <CommentsSheet postId={commentsFor} onClose={() => setCommentsFor(null)} onError={setError} />}
+      {publishing && <PublishDialog onClose={() => setPublishing(false)} onDone={() => { setPublishing(false); setMineOnly(false); root.current?.scrollTo({ top: 0 }) }} onError={setError} />}
     </div>
   )
 }
 
-function PostCard({ post, active, onComments }: { post: Post; active: boolean; onComments: () => void }) {
-  const count = useBridge(videoBridge, () => videoBridge.comments(post.id).filter((c) => !c.deleted).length)
+function PostCard({ post, active, onComments, onError }: { post: Post; active: boolean; onComments: () => void; onError: (message: string) => void }) {
+  const all = useBridge(videoBridge, () => live.video.comments(post.id))
+  const count = all.filter((c) => !c.deleted).length
   const [menu, setMenu] = useState(false)
   const liked = post.likes.includes(ME)
   const mine = post.authorId === ME
 
-  function edit() {
+  async function edit() {
     setMenu(false)
     const caption = window.prompt('Modifier la légende', post.caption)
-    if (caption !== null) videoBridge.editPost(post.id, caption)
+    if (caption === null) return
+    try {
+      await videoBridge.editPost(post.id, caption)
+    } catch (e) {
+      onError(e instanceof Error ? e.message : 'Modification impossible')
+    }
   }
-  function remove() {
+  async function remove() {
     setMenu(false)
-    if (window.confirm('Supprimer cette vidéo ?')) videoBridge.removePost(post.id)
+    if (!window.confirm('Supprimer cette vidéo ?')) return
+    try {
+      await videoBridge.removePost(post.id)
+    } catch (e) {
+      onError(e instanceof Error ? e.message : 'Suppression impossible')
+    }
   }
 
   return (
@@ -134,7 +148,11 @@ function PostCard({ post, active, onComments }: { post: Post; active: boolean; o
         {!post.mediaUrl && post.edited && <p className="text-xs opacity-70">modifié</p>}
       </div>
       <div className="absolute right-3 bottom-24 flex flex-col items-center gap-5 text-white">
-        <button className="flex flex-col items-center" onClick={() => videoBridge.toggleLike(post.id)} aria-label="J'aime">
+        <button
+          className="flex flex-col items-center"
+          aria-label="J'aime"
+          onClick={() => { void videoBridge.toggleLike(post.id).catch((e: unknown) => onError(e instanceof Error ? e.message : 'Action impossible')) }}
+        >
           <span className="text-3xl drop-shadow">{liked ? '❤️' : '🤍'}</span>
           <span className="text-xs font-bold">{post.likes.length}</span>
         </button>
@@ -159,22 +177,34 @@ function PostCard({ post, active, onComments }: { post: Post; active: boolean; o
 }
 
 /** Commentaires et réponses d'une publication : ajouter, répondre, aimer, modifier et supprimer les siens. */
-function CommentsSheet({ postId, onClose }: { postId: number; onClose: () => void }) {
-  const all = useBridge(videoBridge, () => videoBridge.comments(postId))
+function CommentsSheet({ postId, onClose, onError }: { postId: number; onClose: () => void; onError: (message: string) => void }) {
+  const all = useBridge(videoBridge, () => live.video.comments(postId))
   const [text, setText] = useState('')
   const [replyTo, setReplyTo] = useState<PostComment | null>(null)
   const [editing, setEditing] = useState<PostComment | null>(null)
+  const [busy, setBusy] = useState(false)
   const visible = all.filter((c) => !c.deleted || all.some((r) => r.parentId === c.id && !r.deleted))
   const roots = visible.filter((c) => c.parentId == null)
 
-  function submit() {
+  async function submit() {
     const value = text.trim()
-    if (!value) return
-    if (editing) videoBridge.editComment(editing.id, value)
-    else videoBridge.addComment(postId, value, replyTo ? (replyTo.parentId ?? replyTo.id) : undefined)
-    setText('')
-    setReplyTo(null)
-    setEditing(null)
+    if (!value || busy) return
+    setBusy(true)
+    try {
+      if (editing) await videoBridge.editComment(editing.id, value)
+      else await videoBridge.addComment(postId, value, replyTo ? (replyTo.parentId ?? replyTo.id) : undefined)
+      setText('')
+      setReplyTo(null)
+      setEditing(null)
+    } catch (e) {
+      onError(e instanceof Error ? e.message : 'Envoi impossible')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const act = (op: Promise<unknown>) => {
+    void op.catch((e: unknown) => onError(e instanceof Error ? e.message : 'Action impossible'))
   }
 
   return (
@@ -188,10 +218,10 @@ function CommentsSheet({ postId, onClose }: { postId: number; onClose: () => voi
           {roots.length === 0 && <p className="text-sm text-secondary">Aucun commentaire. Soyez le premier !</p>}
           {roots.map((c) => (
             <div key={c.id} className="flex flex-col gap-3">
-              <CommentRow c={c} onReply={() => { setReplyTo(c); setEditing(null) }} onEdit={() => { setEditing(c); setReplyTo(null); setText(c.text) }} />
+              <CommentRow c={c} act={act} onReply={() => { setReplyTo(c); setEditing(null) }} onEdit={() => { setEditing(c); setReplyTo(null); setText(c.text) }} />
               {visible.filter((r) => r.parentId === c.id).map((r) => (
                 <div key={r.id} className="ml-10">
-                  <CommentRow c={r} onReply={() => { setReplyTo(r); setEditing(null) }} onEdit={() => { setEditing(r); setReplyTo(null); setText(r.text) }} />
+                  <CommentRow c={r} act={act} onReply={() => { setReplyTo(r); setEditing(null) }} onEdit={() => { setEditing(r); setReplyTo(null); setText(r.text) }} />
                 </div>
               ))}
             </div>
@@ -210,9 +240,9 @@ function CommentsSheet({ postId, onClose }: { postId: number; onClose: () => voi
               placeholder="Ajouter un commentaire…"
               value={text}
               onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && submit()}
+              onKeyDown={(e) => e.key === 'Enter' && void submit()}
             />
-            <button className="rounded-full bg-brand text-white px-4 font-semibold disabled:opacity-50" disabled={!text.trim()} onClick={submit}>
+            <button className="rounded-full bg-brand text-white px-4 font-semibold disabled:opacity-50" disabled={!text.trim() || busy} onClick={() => void submit()}>
               {editing ? 'Enregistrer' : 'Envoyer'}
             </button>
           </div>
@@ -222,7 +252,7 @@ function CommentsSheet({ postId, onClose }: { postId: number; onClose: () => voi
   )
 }
 
-function CommentRow({ c, onReply, onEdit }: { c: PostComment; onReply: () => void; onEdit: () => void }) {
+function CommentRow({ c, act, onReply, onEdit }: { c: PostComment; act: (op: Promise<unknown>) => void; onReply: () => void; onEdit: () => void }) {
   const mine = c.authorId === ME
   const liked = c.likes.includes(ME)
   return (
@@ -236,10 +266,10 @@ function CommentRow({ c, onReply, onEdit }: { c: PostComment; onReply: () => voi
           <>
             <p className="text-sm break-words">{c.text}</p>
             <div className="flex gap-4 text-xs text-secondary mt-1">
-              <button onClick={() => videoBridge.toggleCommentLike(c.id)}>{liked ? '❤️' : '🤍'} {c.likes.length}</button>
+              <button onClick={() => act(videoBridge.toggleCommentLike(c.id))}>{liked ? '❤️' : '🤍'} {c.likes.length}</button>
               <button onClick={onReply}>Répondre</button>
               {mine && <button onClick={onEdit}>Modifier</button>}
-              {mine && <button className="text-negative" onClick={() => videoBridge.removeComment(c.id)}>Supprimer</button>}
+              {mine && <button className="text-negative" onClick={() => act(videoBridge.removeComment(c.id))}>Supprimer</button>}
             </div>
           </>
         )}
@@ -249,15 +279,23 @@ function CommentRow({ c, onReply, onEdit }: { c: PostComment; onReply: () => voi
 }
 
 /** Publier : photo ou vidéo (facultatif) et/ou légende ; une légende seule est acceptée. */
-function PublishDialog({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
+function PublishDialog({ onClose, onDone, onError }: { onClose: () => void; onDone: () => void; onError: (message: string) => void }) {
   const [file, setFile] = useState<File | null>(null)
   const [caption, setCaption] = useState('')
+  const [busy, setBusy] = useState(false)
   const preview = file ? URL.createObjectURL(file) : ''
   useEffect(() => () => { if (preview) URL.revokeObjectURL(preview) }, [preview])
 
   async function publish() {
-    await videoBridge.publish({ caption, file: file ?? undefined })
-    onDone()
+    if (busy) return
+    setBusy(true)
+    try {
+      await videoBridge.publish({ caption, file: file ?? undefined })
+      onDone()
+    } catch (e) {
+      onError(e instanceof Error ? e.message : 'Publication impossible')
+      setBusy(false)
+    }
   }
 
   return (
@@ -281,7 +319,7 @@ function PublishDialog({ onClose, onDone }: { onClose: () => void; onDone: () =>
         />
         <div className="flex gap-3 justify-end">
           <button className="rounded-xl px-4 py-2.5 font-semibold text-secondary" onClick={onClose}>Annuler</button>
-          <button className="rounded-xl bg-brand hover:bg-brand-dark text-white px-5 py-2.5 font-semibold disabled:opacity-50" disabled={!file && !caption.trim()} onClick={publish}>
+          <button className="rounded-xl bg-brand hover:bg-brand-dark text-white px-5 py-2.5 font-semibold disabled:opacity-50" disabled={busy || (!file && !caption.trim())} onClick={() => void publish()}>
             Publier
           </button>
         </div>

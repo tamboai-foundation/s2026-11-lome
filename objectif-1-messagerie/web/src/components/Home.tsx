@@ -1,16 +1,33 @@
-import { useEffect, useState } from 'react'
-import type { Conversation, Message, MessagingBridge, User } from '../lib/bridge'
+import { useEffect, useRef, useState } from 'react'
+import { live, type Conversation, type Message, type MessagingBridge, type User } from '../lib/bridge'
 import ConversationView from './ConversationView'
 
 const FILTERS = ['Toutes', 'Non lues', 'Épinglées', 'Archivées'] as const
 type Filter = (typeof FILTERS)[number]
 
+/**
+ * Abonnement aux ponts : ils émettent après confirmation d'une écriture (ou à l'arrivée d'une lecture)
+ * et `read` renvoie immédiatement la dernière valeur connue. Aucun rendu n'attend une Promise.
+ */
 export function useBridge<T>(bridge: { subscribe(listener: () => void): () => void }, read: () => T): T {
-  // Les mocks émettent à chaque changement : on force un nouveau rendu et on relit l'état du pont.
   const [version, setVersion] = useState(0)
-  useEffect(() => bridge.subscribe(() => setVersion((v) => v + 1)), [bridge])
+  // `read` dans une ref : la fonction est recréée à chaque rendu (fermeture sur une nouvelle clé),
+  // sans pour autant réabonner.
+  const readRef = useRef(read)
+  readRef.current = read
+  useEffect(() => {
+    // Un seul abonnement par pont ; le nettoyage le retire au démontage ou au changement de pont.
+    const off = bridge.subscribe(() => setVersion((v) => v + 1))
+    // Une lecture peut aboutir entre le rendu et cet abonnement (lecture TGate rapide après
+    // connexion) : ce rendu supplémentaire affiche la valeur déjà présente dans le cache.
+    setVersion((v) => v + 1)
+    return off
+  }, [bridge])
+  // `ReadCache.read()` relance la lecture si nécessaire (dédupliquée par `pending`).
+  // Aucune minuterie, donc aucun risque de boucle de rendu.
+  const value = readRef.current()
   void version
-  return read()
+  return value
 }
 
 export const hour = (t: number) => new Date(t).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
@@ -26,8 +43,8 @@ export function Avatar({ name, size = 44 }: { name: string; size?: number }) {
   )
 }
 
-export default function Home({ user, bridge, onLogout, openChatWith, onChatOpened }: { user: User; bridge: MessagingBridge; onLogout: () => void; openChatWith?: string | null; onChatOpened?: () => void }) {
-  const convs = useBridge(bridge, () => bridge.conversations())
+export default function Home({ user, bridge, onLogout, openChatWith, onChatOpened }: { user: User; bridge: MessagingBridge; onLogout: () => void; openChatWith?: User | null; onChatOpened?: () => void }) {
+  const convs = useBridge(bridge, () => live.messaging.conversations())
   const [selected, setSelected] = useState<number | null>(null)
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<Filter>('Toutes')
@@ -48,14 +65,16 @@ export default function Home({ user, bridge, onLogout, openChatWith, onChatOpene
   // « Écrire un message » depuis l'écran Personnes : ouvre la conversation de cette personne (la crée si besoin).
   useEffect(() => {
     if (!openChatWith) return
-    const existing = bridge.conversations().find((c) => c.title === openChatWith)
-    setSelected(existing ? existing.id : bridge.createConversation(openChatWith))
+    void bridge
+      .createConversation(openChatWith.name, openChatWith)
+      .then((id) => setSelected(id))
     onChatOpened?.()
   }, [openChatWith, bridge, onChatOpened])
 
   function newConversation() {
     const title = window.prompt('Nom de la conversation')?.trim()
-    if (title) setSelected(bridge.createConversation(title))
+    if (!title) return
+    void bridge.createConversation(title).then((id) => setSelected(id))
   }
 
   return (
@@ -88,8 +107,8 @@ export default function Home({ user, bridge, onLogout, openChatWith, onChatOpene
         </div>
         <div className="flex-1 overflow-y-auto border-t border-hairline">
           {shown.map((c) => (
-            <Row key={c.id} c={c} last={bridge.lastMessage(c.id)} active={c.id === selected}
-              onClick={() => { setSelected(c.id); bridge.markRead(c.id) }} />
+            <Row key={c.id} c={c} last={live.messaging.lastMessage(c.id)} active={c.id === selected}
+              onClick={() => { setSelected(c.id); void bridge.markRead(c.id) }} />
           ))}
         </div>
       </aside>
