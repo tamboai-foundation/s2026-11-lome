@@ -22,6 +22,7 @@ Barre d'onglets : **Messages**, **Vidéos**, **Personnes**, **Profil**.
 - Les écrans ne changent pas : votre travail est de **concevoir vos modèles TModeler** (utilisateur, conversation, message, publication, commentaire, j'aime) puis d'écrire les trois implémentations des interfaces (`AccountBridge`, `MessagingBridge`, `VideoBridge`) à partir de ces modèles. Les photos et vidéos choisies dans l'interface sont des fichiers : à enregistrer comme médias TModeler.
 
 ## TModeler (core Kotlin/Wasm)
+- Modèle de données (MCD, MLD, règles) : [`docs/ngoma-modele-donnees.md`](docs/ngoma-modele-donnees.md). Les 9 modèles (utilisateur, conversation, participant, message, réaction, publication, j'aime, commentaire) sont dans `core/src/commonMain/.../models`.
 - `core/` : `co.tamboai:TModeler:1.0.1` (Maven Central), `core/src/commonMain/.../NGomaCore.kt` (init) et `models/Note.kt` (modèle d'exemple).
 - Construire (un seul build Gradle à la fois, c'est lourd) :
 ```
