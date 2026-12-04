@@ -18,3 +18,4 @@ Le détail et l'état de vos tâches sont sur le site Foundation, dans « Mes t�
 - Test Git : lamita abdoul malick
 - Test Git : Manan Nenamba
 - Test Git : Sokhna Maimouna Thiam 
+- Test Git : Douae Chemnane
