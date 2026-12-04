@@ -189,9 +189,11 @@ object NGomaBridge {
             comment(first, users[3], "Merci pour le partage 🙏", 2_800_000)
             comment(first, users[1], "Merci Kofi !", 2_500_000, firstComment)
 
-            // Comportement d'origine : le compte de démonstration reste connecté après le premier démarrage.
-            currentUserId = me._id_
-    
+            // Aucune session n'est ouverte par le seed : F1-16 exige une identité explicite.
+            // L'application restaure elle-même la session (`ngomaSetCurrentUser`) ou affiche l'écran
+            // de connexion. Laisser `currentUserId = me._id_` ici rendait l'annuaire lisible sans
+            // session dès le premier démarrage (défaut démontré par les tests de sécurité).
+
                 }
             } catch (t: Throwable) {
                 consoleError("seedDemo", t)
@@ -367,6 +369,11 @@ object NGomaBridge {
 
     // ---------------------------------------------------------------- comptes
 
+    /**
+     * Inscription : crée le compte, vérifie l'unicité de l'identifiant puis ouvre la session du nouveau
+     * compte. `currentUserId` n'est fixé qu'APRÈS une écriture réussie : il n'y a pas de faux succès,
+     * et le bridge TS vérifie que l'identité ainsi ouverte correspond bien à l'utilisateur retourné.
+     */
     fun register(name: String, identifier: String, passwordHash: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
         val key = identifier.trim()
         if (key.isBlank()) throw NgomaError("IDENTIFIER_REQUIRED")
@@ -395,7 +402,13 @@ object NGomaBridge {
     }
     }
 
+    /**
+     * Annuaire des utilisateurs. La session est OBLIGATOIRE : l'annuaire n'est pas une donnée
+     * publique. La restauration de session (`tmodeler.restoreSession`) pose l'identité avec
+     * `ngomaSetCurrentUser` AVANT d'appeler cette fonction, ce qui la rend compatible.
+     */
     fun users(query: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        requireCurrentUser(User.tms.all())
         val q = query.trim().lowercase()
         "[" + User.tms.all()
             .filter { it.name_.lowercase().contains(q) || it.bio_.lowercase().contains(q) }
@@ -403,15 +416,19 @@ object NGomaBridge {
     }
     }
 
-    /** L'utilisateur [id], ou `null` s'il n'existe pas (session obsolète). */
+    /**
+     * L'utilisateur [id], ou `null` s'il n'existe pas (session obsolète).
+     * La session est obligatoire, comme pour [users] : une session obsolète est refusée par
+     * `requireCurrentUser`, et le pont efface alors l'identité locale.
+     */
     fun user(id: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        requireCurrentUser(User.tms.all())
         User.tms.all().firstOrNull { it._id_ == id }?.let { userJson(it) } ?: "null"
     }
     }
 
     fun updateProfile(name: String, bio: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val u = User.tms.all().firstOrNull { it._id_ == currentUserId }
-            ?: throw NgomaError("NO_CURRENT_USER")
+        val u = requireCurrentUser(User.tms.all())
         if (name.trim().isNotBlank()) u.name_ = name.trim()
         u.bio_ = bio
         User.tms.save(u)
@@ -422,12 +439,11 @@ object NGomaBridge {
     /**
      * Supprime le compte et tous les liens personnels ; les contenus (messages, publications) restent
      * pour l'historique des autres. Tout se fait dans le même bloc TGate.
+     * Les conversations privées devenues sans membre sont supprimées : aucune ligne orpheline.
      */
     fun deleteAccount(reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val me = currentUserId
-        val accounts = User.tms.all()
-        val mine = accounts.filter { it._id_ == me }
-        if (mine.isEmpty()) throw NgomaError("NO_CURRENT_USER")
+        val mine = listOf(requireCurrentUser(User.tms.all()))
+        val me = mine[0]._id_
         ConversationParticipant.tms.delete(
             true,
             ConversationParticipant.tms.all().filter { refId(it.user) == me },
@@ -435,8 +451,17 @@ object NGomaBridge {
         MessageReaction.tms.delete(true, MessageReaction.tms.all().filter { refId(it.user) == me })
         PostLike.tms.delete(true, PostLike.tms.all().filter { refId(it.user) == me })
         CommentLike.tms.delete(true, CommentLike.tms.all().filter { refId(it.user) == me })
-        // Suppression du compte : la fiche utilisateur et ses liens personnels partent ensemble.
         User.tms.delete(true, mine)
+        // Les conversations qui n'ont plus aucun membre n'ont plus de sens : on les retire avec leurs
+        // messages. Celles qui gardent d'autres membres restent intactes (historique des autres).
+        val remaining = ConversationParticipant.tms.all().map { refId(it.conversation) }.toSet()
+        val orphans = Conversation.tms.all().filter { it._id_ !in remaining }
+        if (orphans.isNotEmpty()) {
+            val orphanIds = orphans.map { it._id_ }.toSet()
+            MessageReaction.tms.delete(true, MessageReaction.tms.all().filter { refId(it.message) in orphanIds })
+            Message.tms.delete(true, Message.tms.all().filter { refId(it.conversation) in orphanIds })
+            Conversation.tms.delete(true, orphans)
+        }
         currentUserId = -1L
         """{"ok":true}"""
     }
@@ -445,7 +470,7 @@ object NGomaBridge {
     // ---------------------------------------------------------------- messagerie
 
     fun conversations(reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val me = currentUserId
+        val me = requireCurrentUser(User.tms.all())._id_
         val participants = ConversationParticipant.tms.all()
         val messages = Message.tms.all()
         val reactions = MessageReaction.tms.all()
@@ -462,6 +487,10 @@ object NGomaBridge {
     }
 
     fun messages(conversationId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val me = requireCurrentUser(User.tms.all())._id_
+        requireConversation(Conversation.tms.all(), conversationId)
+        // Sans cette ligne, n'importe qui pouvait lire un fil privé en connaissant son _id.
+        requireParticipant(ConversationParticipant.tms.all(), conversationId, me)
         val reactions = MessageReaction.tms.all()
         "[" + Message.tms.all()
             .filter { refId(it.conversation) == conversationId }
@@ -484,36 +513,66 @@ object NGomaBridge {
             this.joinedAt.setValue(now())
         }
 
+    // ---------------------------------------------------------------- autorisations
+    //
+    // Ces fonctions ne lisent PAS la base : elles ne prennent que des données DÉJÀ lues dans le bloc
+    // TGate courant (voir l'en-tête : `all`/`save`/`delete` exigent un contexte fourni par TGate.data).
+    // Elles centralisent les règles, pour qu'un junior n'ait pas à les recopier ni à les oublier.
+
+    /** Utilisateur courant, qui doit être positif ET exister dans la base, sinon `NO_CURRENT_USER`. */
+    private fun requireCurrentUser(users: List<User>): User {
+        val id = currentUserId
+        if (id <= 0) throw NgomaError("NO_CURRENT_USER")
+        return users.firstOrNull { it._id_ == id } ?: throw NgomaError("NO_CURRENT_USER")
+    }
+
+    /** Conversation existante, sinon `CONVERSATION_NOT_FOUND`. */
+    private fun requireConversation(conversations: List<Conversation>, conversationId: Long): Conversation =
+        conversations.firstOrNull { it._id_ == conversationId } ?: throw NgomaError("CONVERSATION_NOT_FOUND")
+
+    /**
+     * Participation réelle de [userId] à [conversationId], sinon `FORBIDDEN`.
+     * Une opération n'inscrit JAMAIS un utilisateur de force : c'est exactement la faille corrigée par F1-16.
+     */
+    private fun requireParticipant(
+        participants: List<ConversationParticipant>,
+        conversationId: Long,
+        userId: Long,
+    ): ConversationParticipant = participants.firstOrNull {
+        refId(it.conversation) == conversationId && refId(it.user) == userId
+    } ?: throw NgomaError("FORBIDDEN")
+
+    /** Message existant, sinon `MESSAGE_NOT_FOUND`. */
+    private fun requireMessage(messages: List<Message>, messageId: Long): Message =
+        messages.firstOrNull { it._id_ == messageId } ?: throw NgomaError("MESSAGE_NOT_FOUND")
+
     fun send(conversationId: Long, text: String, replyToId: Long, attachment: String, reply: (String) -> Unit) =
         TGate.data {
             finish(reply) {
-            val me = currentUserId
-            val conv = Conversation.tms.all().firstOrNull { it._id_ == conversationId }
-                ?: throw NgomaError("CONVERSATION_NOT_FOUND")
-            val author = User.tms.all().firstOrNull { it._id_ == me }
-                ?: throw NgomaError("NO_CURRENT_USER")
+            val author = requireCurrentUser(User.tms.all())
+            val me = author._id_
+            val conv = requireConversation(Conversation.tms.all(), conversationId)
+            // Appartenance obligatoire : aucun envoi, donc aucune participation, n'est créé « au passage ».
+            val participation = requireParticipant(ConversationParticipant.tms.all(), conversationId, me)
             val body = text.trim()
             // RG : un message doit avoir un texte ou une pièce jointe (jamais un message vide).
             if (body.isEmpty() && attachment.isBlank()) throw NgomaError("EMPTY_MESSAGE")
 
-            val participants = ConversationParticipant.tms.all()
-            val participation = participants.firstOrNull {
-                refId(it.conversation) == conversationId && refId(it.user) == me
-            } ?: newParticipant(conv, author).also { ConversationParticipant.tms.save(it) }
-
             val messages = Message.tms.all()
+            // RG7 : une réponse cite un message de la MÊME conversation. Une référence invalide est une
+            // erreur explicite, jamais ignorée en silence.
+            val replyTo = if (replyToId > 0) {
+                messages.firstOrNull { it._id_ == replyToId && refId(it.conversation) == conversationId }
+                    ?: throw NgomaError("REPLY_NOT_FOUND")
+            } else null
+
             val m = Message().apply {
                 this.conversation_ = conv
                 this.author_ = author
                 this.text_ = body
                 // FileField est facultatif : ne jamais lui donner une chaîne vide (isValid échouerait).
                 if (attachment.isNotBlank()) this.attachment.setValue(attachment.trim())
-                // RG7 : une réponse cite un message de la même conversation.
-                if (replyToId > 0) {
-                    messages.firstOrNull {
-                        it._id_ == replyToId && refId(it.conversation) == conversationId
-                    }?.let { this.replyTo_ = it }
-                }
+                if (replyTo != null) this.replyTo_ = replyTo
                 this.createdAt.setValue(now())
                 this.edited_ = false
                 this.deleted_ = false
@@ -532,9 +591,13 @@ object NGomaBridge {
         }
 
     fun editMessage(messageId: Long, text: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val m = Message.tms.all().firstOrNull { it._id_ == messageId }
-            ?: throw NgomaError("MESSAGE_NOT_FOUND")
-        if (refId(m.author) != currentUserId) throw NgomaError("FORBIDDEN")
+        val me = requireCurrentUser(User.tms.all())._id_
+        val m = requireMessage(Message.tms.all(), messageId)
+        // Appartenance : on ne modifie que dans une conversation dont on est membre…
+        requireParticipant(ConversationParticipant.tms.all(), refId(m.conversation), me)
+        // …et que son propre message (contrôle d'auteur réel, pas seulement d'interface).
+        if (refId(m.author) != me) throw NgomaError("FORBIDDEN")
+        if (m.deleted_) throw NgomaError("MESSAGE_DELETED")
         if (text.trim().isEmpty() && fileValue(m.attachment) == null) throw NgomaError("EMPTY_MESSAGE")
         m.text_ = text.trim()
         m.edited_ = true
@@ -544,9 +607,10 @@ object NGomaBridge {
     }
 
     fun deleteMessage(messageId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val m = Message.tms.all().firstOrNull { it._id_ == messageId }
-            ?: throw NgomaError("MESSAGE_NOT_FOUND")
-        if (refId(m.author) != currentUserId) throw NgomaError("FORBIDDEN")
+        val me = requireCurrentUser(User.tms.all())._id_
+        val m = requireMessage(Message.tms.all(), messageId)
+        requireParticipant(ConversationParticipant.tms.all(), refId(m.conversation), me)
+        if (refId(m.author) != me) throw NgomaError("FORBIDDEN")
         // Suppression logique : le message reste en base pour les citations et les autres membres.
         m.deleted_ = true
         m.text_ = ""
@@ -558,17 +622,19 @@ object NGomaBridge {
 
     /** Bascule la réaction de l'utilisateur courant : même emoji = retrait, sinon remplacement. */
     fun react(messageId: Long, emoji: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val me = currentUserId
-        val m = Message.tms.all().firstOrNull { it._id_ == messageId }
-            ?: throw NgomaError("MESSAGE_NOT_FOUND")
-        val author = User.tms.all().firstOrNull { it._id_ == me }
-            ?: throw NgomaError("NO_CURRENT_USER")
+        val author = requireCurrentUser(User.tms.all())
+        val me = author._id_
+        val m = requireMessage(Message.tms.all(), messageId)
+        // Appartenance d'abord : un non-membre reçoit FORBIDDEN, et ne peut donc pas réagir.
+        requireParticipant(ConversationParticipant.tms.all(), refId(m.conversation), me)
+        if (m.deleted_) throw NgomaError("MESSAGE_DELETED")
         if (emoji.isBlank()) throw NgomaError("EMPTY_EMOJI")
-        val mine = MessageReaction.tms.all().firstOrNull {
-            refId(it.message) == messageId && refId(it.user) == me
-        }
+        val reactions = MessageReaction.tms.all()
+        val mine = reactions.firstOrNull { refId(it.message) == messageId && refId(it.user) == me }
         if (mine != null) {
-            if (mine.emoji_ == emoji) MessageReaction.tms.delete(true, MessageReaction.tms.all().filter { refId(it.message) == messageId && refId(it.user) == me }) else {
+            if (mine.emoji_ == emoji) {
+                MessageReaction.tms.delete(true, listOf(mine))
+            } else {
                 mine.emoji_ = emoji
                 MessageReaction.tms.save(mine)
             }
@@ -585,15 +651,10 @@ object NGomaBridge {
     }
 
     fun markRead(conversationId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val me = currentUserId
-        val conv = Conversation.tms.all().firstOrNull { it._id_ == conversationId }
-            ?: throw NgomaError("CONVERSATION_NOT_FOUND")
-        val user = User.tms.all().firstOrNull { it._id_ == me }
-            ?: throw NgomaError("NO_CURRENT_USER")
-        val existing = ConversationParticipant.tms.all().firstOrNull {
-            refId(it.conversation) == conversationId && refId(it.user) == me
-        }
-        val p = existing ?: newParticipant(conv, user).also { ConversationParticipant.tms.save(it) }
+        val me = requireCurrentUser(User.tms.all())._id_
+        requireConversation(Conversation.tms.all(), conversationId)
+        // Seul un membre existant peut marquer lu : aucune participation créée pour la circonstance.
+        val p = requireParticipant(ConversationParticipant.tms.all(), conversationId, me)
         p.lastReadAt.setValue(now())
         ConversationParticipant.tms.save(p)
         """{"ok":true}"""
@@ -602,14 +663,10 @@ object NGomaBridge {
 
     fun setFlag(conversationId: Long, flag: String, value: Boolean, reply: (String) -> Unit) = TGate.data { finish(reply) {
         if (flag != "pinned" && flag != "muted" && flag != "archived") throw NgomaError("UNKNOWN_FLAG")
-        val conv = Conversation.tms.all().firstOrNull { it._id_ == conversationId }
-            ?: throw NgomaError("CONVERSATION_NOT_FOUND")
-        val user = User.tms.all().firstOrNull { it._id_ == currentUserId }
-            ?: throw NgomaError("NO_CURRENT_USER")
-        val existing = ConversationParticipant.tms.all().firstOrNull {
-            refId(it.conversation) == conversationId && refId(it.user) == currentUserId
-        }
-        val p = existing ?: newParticipant(conv, user).also { ConversationParticipant.tms.save(it) }
+        val me = requireCurrentUser(User.tms.all())._id_
+        requireConversation(Conversation.tms.all(), conversationId)
+        // Un utilisateur ne modifie que SES préférences : la participation doit déjà exister.
+        val p = requireParticipant(ConversationParticipant.tms.all(), conversationId, me)
         when (flag) {
             "pinned" -> p.pinned_ = value
             "muted" -> p.muted_ = value
@@ -620,31 +677,34 @@ object NGomaBridge {
     }
     }
 
+    /**
+     * Crée une conversation de groupe vide (le créateur en est le seul membre).
+     * Aucun autre utilisateur n'est ajouté : pour discuter à deux, utiliser `startConversationWith`.
+     */
     fun createConversation(title: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val me = requireCurrentUser(User.tms.all())
         val c = Conversation().apply {
             this.title_ = title.trim().ifBlank { "Nouvelle conversation" }
             this.createdAt.setValue(now())
             this.updatedAt.setValue(now())
         }
         Conversation.tms.save(c)
-        if (currentUserId > 0) {
-            User.tms.all().firstOrNull { it._id_ == currentUserId }?.let { me ->
-                newParticipant(c, me).also { ConversationParticipant.tms.save(it) }
-            }
-        }
+        newParticipant(c, me).also { ConversationParticipant.tms.save(it) }
         """{"id":${c._id_}}"""
     }
     }
 
     fun startConversationWith(userId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val me = currentUserId
-        val other = User.tms.all().firstOrNull { it._id_ == userId }
-            ?: throw NgomaError("USER_NOT_FOUND")
-        // Réutilise la conversation à deux qui contient déjà les deux participants.
+        val me = requireCurrentUser(User.tms.all())
+        if (userId == me._id_) throw NgomaError("INVALID_TARGET")
+        val other = User.tms.all().firstOrNull { it._id_ == userId } ?: throw NgomaError("USER_NOT_FOUND")
+        // Réutilise UNIQUEMENT une conversation privée : exactement DEUX membres, l'appelant et la cible.
+        // Une conversation de groupe qui contient aussi ces deux personnes ne doit jamais être retournée
+        // (elle resterait un groupe à plusieurs membres) : on exige donc la cardinalité exacte de 2.
         val participants = ConversationParticipant.tms.all()
         for (c in Conversation.tms.all()) {
-            val members = participants.filter { refId(it.conversation) == c._id_ }.map { refId(it.user) }
-            if (members.size == 2 && me in members && userId in members) {
+            val members = participants.filter { refId(it.conversation) == c._id_ }.map { refId(it.user) }.toSet()
+            if (members.size == 2 && me._id_ in members && userId in members) {
                 return@finish """{"id":${c._id_}}"""
             }
         }
@@ -654,27 +714,64 @@ object NGomaBridge {
             this.updatedAt.setValue(now())
         }
         Conversation.tms.save(c)
-        User.tms.all().firstOrNull { it._id_ == me }
-            ?.let { newParticipant(c, it).also { p -> ConversationParticipant.tms.save(p) } }
+        newParticipant(c, me).also { ConversationParticipant.tms.save(it) }
         newParticipant(c, other).also { ConversationParticipant.tms.save(it) }
         """{"id":${c._id_}}"""
     }
     }
 
+    /**
+     * Ajoute un membre à une conversation existante (futur écran Participants).
+     *
+     * Règle métier F1-16 (volontairement simple, aucun système de rôles pour ce périmètre) :
+     * - l'appelant doit être un MEMBRE déjà existant de la conversation ; sinon `FORBIDDEN`
+     *   (un non-membre ne peut donc jamais s'ajouter, ni ajouter quelqu'un, dans un fil étranger) ;
+     * - la cible doit être un utilisateur EXISTANT ; sinon `USER_NOT_FOUND` ;
+     * - un utilisateur ne peut pas être ajouté deux fois ; sinon `ALREADY_PARTICIPANT`.
+     * Tout membre peut ajouter tout utilisateur : le rôle « administrateur » est hors périmètre F1-16.
+     */
+    fun addParticipant(conversationId: Long, userId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val me = requireCurrentUser(User.tms.all())
+        requireConversation(Conversation.tms.all(), conversationId)
+        val participants = ConversationParticipant.tms.all()
+        requireParticipant(participants, conversationId, me._id_)
+        val target = User.tms.all().firstOrNull { it._id_ == userId } ?: throw NgomaError("USER_NOT_FOUND")
+        participants.firstOrNull { refId(it.conversation) == conversationId && refId(it.user) == userId }
+            ?.let { throw NgomaError("ALREADY_PARTICIPANT") }
+        val conv = requireConversation(Conversation.tms.all(), conversationId)
+        newParticipant(conv, target).also { ConversationParticipant.tms.save(it) }
+        """{"ok":true}"""
+    }
+    }
+
     // ---------------------------------------------------------------- publications
 
+    /**
+     * Publications, selon la convention de [userId] :
+     * - `0` : fil général (toutes les publications non supprimées) ;
+     * - `-1` : publications de l'utilisateur connecté ;
+     * - `id > 0` : publications de cet utilisateur (tableau vide si l'identifiant est inconnu) ;
+     * - `id < -1` : `INVALID_USER`.
+     * La session est obligatoire dans tous les cas (`NO_CURRENT_USER`).
+     */
     fun posts(userId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        val me = requireCurrentUser(User.tms.all())._id_
+        if (userId < -1) throw NgomaError("INVALID_USER")
+        val authorId = when (userId) {
+            0L -> null
+            -1L -> me
+            else -> userId
+        }
         val likes = PostLike.tms.all()
         "[" + Post.tms.all()
-            .filter { !it.deleted_ && (userId <= 0 || refId(it.author) == userId) }
+            .filter { !it.deleted_ && (authorId == null || refId(it.author) == authorId) }
             .sortedByDescending { msOf(it.createdAt) }
             .joinToString(",") { postJson(it, likes) } + "]"
     }
     }
 
     fun publish(caption: String, mediaPath: String, mediaType: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val author = User.tms.all().firstOrNull { it._id_ == currentUserId }
-            ?: throw NgomaError("NO_CURRENT_USER")
+        val author = requireCurrentUser(User.tms.all())
         val text = caption.trim()
         if (text.isEmpty() && mediaPath.isBlank()) throw NgomaError("EMPTY_POST")
         val p = Post().apply {
@@ -692,8 +789,10 @@ object NGomaBridge {
     }
 
     fun editPost(postId: Long, caption: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val p = Post.tms.all().firstOrNull { it._id_ == postId } ?: throw NgomaError("POST_NOT_FOUND")
-        if (refId(p.author) != currentUserId) throw NgomaError("FORBIDDEN")
+        val me = requireCurrentUser(User.tms.all())._id_
+        val p = Post.tms.all().firstOrNull { it._id_ == postId && !it.deleted_ }
+            ?: throw NgomaError("POST_NOT_FOUND")
+        if (refId(p.author) != me) throw NgomaError("FORBIDDEN")
         if (caption.trim().isEmpty() && fileValue(p.media) == null) throw NgomaError("EMPTY_POST")
         p.caption_ = caption.trim()
         p.edited_ = true
@@ -703,8 +802,10 @@ object NGomaBridge {
     }
 
     fun deletePost(postId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val p = Post.tms.all().firstOrNull { it._id_ == postId } ?: throw NgomaError("POST_NOT_FOUND")
-        if (refId(p.author) != currentUserId) throw NgomaError("FORBIDDEN")
+        val me = requireCurrentUser(User.tms.all())._id_
+        val p = Post.tms.all().firstOrNull { it._id_ == postId && !it.deleted_ }
+            ?: throw NgomaError("POST_NOT_FOUND")
+        if (refId(p.author) != me) throw NgomaError("FORBIDDEN")
         p.deleted_ = true
         Post.tms.save(p)
         """{"ok":true}"""
@@ -712,21 +813,29 @@ object NGomaBridge {
     }
 
     fun togglePostLike(postId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val me = currentUserId
-        val p = Post.tms.all().firstOrNull { it._id_ == postId } ?: throw NgomaError("POST_NOT_FOUND")
-        val author = User.tms.all().firstOrNull { it._id_ == me } ?: throw NgomaError("NO_CURRENT_USER")
-        val mine = PostLike.tms.all().firstOrNull { refId(it.post) == postId && refId(it.user) == me }
-        if (mine != null) PostLike.tms.delete(true, PostLike.tms.all().filter { refId(it.post) == postId && refId(it.user) == me })
-        else PostLike().apply {
-            this.post_ = p
-            this.user_ = author
-            this.createdAt.setValue(now())
-        }.also { PostLike.tms.save(it) }
+        val author = requireCurrentUser(User.tms.all())
+        val me = author._id_
+        // Une publication supprimée n'est plus un contenu actif : plus de j'aime possible.
+        val p = Post.tms.all().firstOrNull { it._id_ == postId && !it.deleted_ }
+            ?: throw NgomaError("POST_NOT_FOUND")
+        val likes = PostLike.tms.all()
+        val mine = likes.firstOrNull { refId(it.post) == postId && refId(it.user) == me }
+        if (mine != null) {
+            PostLike.tms.delete(true, listOf(mine))
+        } else {
+            PostLike().apply {
+                this.post_ = p
+                this.user_ = author
+                this.createdAt.setValue(now())
+            }.also { PostLike.tms.save(it) }
+        }
         postJson(p, PostLike.tms.all())
     }
     }
 
     fun comments(postId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
+        requireCurrentUser(User.tms.all())
+        Post.tms.all().firstOrNull { it._id_ == postId && !it.deleted_ } ?: throw NgomaError("POST_NOT_FOUND")
         val likes = CommentLike.tms.all()
         "[" + Comment.tms.all()
             .filter { refId(it.post) == postId }
@@ -736,20 +845,23 @@ object NGomaBridge {
     }
 
     fun addComment(postId: Long, text: String, parentId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val p = Post.tms.all().firstOrNull { it._id_ == postId } ?: throw NgomaError("POST_NOT_FOUND")
-        val author = User.tms.all().firstOrNull { it._id_ == currentUserId }
-            ?: throw NgomaError("NO_CURRENT_USER")
-        if (text.trim().isEmpty()) throw NgomaError("EMPTY_COMMENT")
+        val author = requireCurrentUser(User.tms.all())
+        // Chaque commentaire est GET (confirmé par les tests) : le parent est lu dans la même liste.
         val comments = Comment.tms.all()
+        val p = Post.tms.all().firstOrNull { it._id_ == postId && !it.deleted_ }
+            ?: throw NgomaError("POST_NOT_FOUND")
+        if (text.trim().isEmpty()) throw NgomaError("EMPTY_COMMENT")
+        // RG7 : une réponse reste dans la publication de son commentaire parent. Une référence
+        // invalide est une erreur explicite (plus jamais ignorée en silence).
+        val parent = if (parentId > 0) {
+            comments.firstOrNull { it._id_ == parentId && refId(it.post) == postId && !it.deleted_ }
+                ?: throw NgomaError("PARENT_NOT_FOUND")
+        } else null
         val c = Comment().apply {
             this.post_ = p
             this.author_ = author
             this.text_ = text.trim()
-            // RG7 : une réponse reste dans la publication de son commentaire parent.
-            if (parentId > 0) {
-                comments.firstOrNull { it._id_ == parentId && refId(it.post) == postId }
-                    ?.let { this.parent_ = it }
-            }
+            if (parent != null) this.parent_ = parent
             this.createdAt.setValue(now())
             this.edited_ = false
             this.deleted_ = false
@@ -760,9 +872,10 @@ object NGomaBridge {
     }
 
     fun editComment(commentId: Long, text: String, reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val c = Comment.tms.all().firstOrNull { it._id_ == commentId }
+        val me = requireCurrentUser(User.tms.all())._id_
+        val c = Comment.tms.all().firstOrNull { it._id_ == commentId && !it.deleted_ }
             ?: throw NgomaError("COMMENT_NOT_FOUND")
-        if (refId(c.author) != currentUserId) throw NgomaError("FORBIDDEN")
+        if (refId(c.author) != me) throw NgomaError("FORBIDDEN")
         if (text.trim().isEmpty()) throw NgomaError("EMPTY_COMMENT")
         c.text_ = text.trim()
         c.edited_ = true
@@ -772,9 +885,10 @@ object NGomaBridge {
     }
 
     fun deleteComment(commentId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val c = Comment.tms.all().firstOrNull { it._id_ == commentId }
+        val me = requireCurrentUser(User.tms.all())._id_
+        val c = Comment.tms.all().firstOrNull { it._id_ == commentId && !it.deleted_ }
             ?: throw NgomaError("COMMENT_NOT_FOUND")
-        if (refId(c.author) != currentUserId) throw NgomaError("FORBIDDEN")
+        if (refId(c.author) != me) throw NgomaError("FORBIDDEN")
         c.deleted_ = true
         c.text_ = ""
         Comment.tms.save(c)
@@ -783,17 +897,21 @@ object NGomaBridge {
     }
 
     fun toggleCommentLike(commentId: Long, reply: (String) -> Unit) = TGate.data { finish(reply) {
-        val me = currentUserId
-        val c = Comment.tms.all().firstOrNull { it._id_ == commentId }
+        val author = requireCurrentUser(User.tms.all())
+        val me = author._id_
+        val c = Comment.tms.all().firstOrNull { it._id_ == commentId && !it.deleted_ }
             ?: throw NgomaError("COMMENT_NOT_FOUND")
-        val author = User.tms.all().firstOrNull { it._id_ == me } ?: throw NgomaError("NO_CURRENT_USER")
-        val mine = CommentLike.tms.all().firstOrNull { refId(it.comment) == commentId && refId(it.user) == me }
-        if (mine != null) CommentLike.tms.delete(true, CommentLike.tms.all().filter { refId(it.comment) == commentId && refId(it.user) == me })
-        else CommentLike().apply {
-            this.comment_ = c
-            this.user_ = author
-            this.createdAt.setValue(now())
-        }.also { CommentLike.tms.save(it) }
+        val likes = CommentLike.tms.all()
+        val mine = likes.firstOrNull { refId(it.comment) == commentId && refId(it.user) == me }
+        if (mine != null) {
+            CommentLike.tms.delete(true, listOf(mine))
+        } else {
+            CommentLike().apply {
+                this.comment_ = c
+                this.user_ = author
+                this.createdAt.setValue(now())
+            }.also { CommentLike.tms.save(it) }
+        }
         commentJson(c, CommentLike.tms.all())
     }
     }
@@ -930,6 +1048,10 @@ fun ngomaCreateConversation(title: String, done: (String) -> Unit) =
 @JsExport @JsName("ngomaStartConversationWith")
 fun ngomaStartConversationWith(userId: Double, done: (String) -> Unit) =
     NGomaBridge.startConversationWith(userId.toLong(), done)
+
+@JsExport @JsName("ngomaAddParticipant")
+fun ngomaAddParticipant(conversationId: Double, userId: Double, done: (String) -> Unit) =
+    NGomaBridge.addParticipant(conversationId.toLong(), userId.toLong(), done)
 
 @JsExport @JsName("ngomaPosts")
 fun ngomaPosts(userId: Double, done: (String) -> Unit) = NGomaBridge.posts(userId.toLong(), done)

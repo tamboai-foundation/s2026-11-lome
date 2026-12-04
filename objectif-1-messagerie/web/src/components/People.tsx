@@ -1,10 +1,10 @@
 import { useState } from 'react'
-import { accountBridge, videoBridge, live, ME, type User } from '../lib/bridge'
+import { accountBridge, videoBridge, live, type User } from '../lib/bridge'
 import { Avatar, useBridge } from './Home'
 import { PostMiniature } from './VideoFeed'
 
 /** Gestion des utilisateurs (M1 SI, module 1) : voir les utilisateurs, rechercher, ouvrir un profil, écrire à quelqu'un. */
-export default function People({ onWrite }: { onWrite: (user: User) => void }) {
+export default function People({ me, onWrite }: { me: number; onWrite: (user: User) => void }) {
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<number | null>(null)
   const users = useBridge(accountBridge, () => live.account.users(query))
@@ -33,7 +33,7 @@ export default function People({ onWrite }: { onWrite: (user: User) => void }) {
             >
               <Avatar name={u.name} />
               <div className="min-w-0">
-                <p className="font-semibold truncate">{u.name}{u.id === ME ? ' (vous)' : ''}</p>
+                <p className="font-semibold truncate">{u.name}{u.id === me ? ' (vous)' : ''}</p>
                 <p className="text-[13px] text-secondary truncate">{u.bio || 'Pas de description'}</p>
               </div>
             </button>
@@ -42,7 +42,7 @@ export default function People({ onWrite }: { onWrite: (user: User) => void }) {
       </aside>
       <main className={`${current ? 'flex' : 'hidden md:flex'} flex-1 min-w-0 flex-col`}>
         {current ? (
-          <UserDetail user={current} onBack={() => setSelected(null)} onWrite={onWrite} />
+          <UserDetail user={current} me={me} onBack={() => setSelected(null)} onWrite={onWrite} />
         ) : (
           <div className="h-full flex items-center justify-center text-secondary">Sélectionnez une personne</div>
         )}
@@ -51,7 +51,7 @@ export default function People({ onWrite }: { onWrite: (user: User) => void }) {
   )
 }
 
-function UserDetail({ user, onBack, onWrite }: { user: User; onBack: () => void; onWrite: (user: User) => void }) {
+function UserDetail({ user, me, onBack, onWrite }: { user: User; me: number; onBack: () => void; onWrite: (user: User) => void }) {
   const posts = useBridge(videoBridge, () => live.video.userPosts(user.id))
   return (
     <div className="h-full overflow-y-auto">
@@ -61,7 +61,7 @@ function UserDetail({ user, onBack, onWrite }: { user: User; onBack: () => void;
         <h2 className="text-2xl font-extrabold">{user.name}</h2>
         <p className="text-secondary text-sm text-center max-w-md">{user.bio || 'Pas de description'}</p>
         {user.joinedAt && <p className="text-xs text-secondary/70">Membre depuis le {new Date(user.joinedAt).toLocaleDateString('fr-FR')}</p>}
-        {user.id !== ME && (
+        {user.id !== me && (
           <button className="mt-2 rounded-xl bg-brand hover:bg-brand-dark text-white font-semibold px-5 py-2.5" onClick={() => onWrite(user)}>
             Écrire un message
           </button>

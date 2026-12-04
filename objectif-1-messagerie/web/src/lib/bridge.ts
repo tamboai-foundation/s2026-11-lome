@@ -1,14 +1,18 @@
-import { hasCore } from './tm'
+import { hasCore, isDemoMode, lastCoreError } from './tm'
 import { AccountBridgeMock, MessagingBridgeMock, VideoBridgeMock } from './mock'
 import { TModelerAccountBridge, TModelerMessagingBridge, TModelerVideoBridge } from './tmodeler'
 import type {
   AccountBridge, Conversation, MessagingBridge, Message, Post, PostComment, User, VideoBridge,
 } from './types'
 
-/** Identifiant de l'utilisateur connecté (live binding ESM : importé par les composants). */
-export let ME = 1
+/**
+ * Identifiant de l'utilisateur connecté (live binding ESM : importé par les composants).
+ * `0` = personne n'est connecté. On ne retombe JAMAIS sur un utilisateur existant (ancien `ME = 1`,
+ * qui attribuait les écritures faites hors session au premier compte venu).
+ */
+export let ME = 0
 function setMe(id: number) {
-  ME = id > 0 ? id : 1
+  ME = Number.isFinite(id) && id > 0 ? id : 0
 }
 
 const mockAccount = new AccountBridgeMock()
@@ -19,11 +23,29 @@ const coreAccount = new TModelerAccountBridge(setMe)
 const coreMessaging = new TModelerMessagingBridge()
 const coreVideo = new TModelerVideoBridge()
 
-// Si le core TModeler n'a pas pu démarrer, l'application continue avec les mocks.
-const impl = {
-  account: () => (hasCore() ? coreAccount : mockAccount),
-  messaging: () => (hasCore() ? coreMessaging : mockMessaging),
-  video: () => (hasCore() ? coreVideo : mockVideo),
+/**
+ * Aiguillage explicite des modes.
+ * - **core** : le noyau TModeler est chargé → implémentations réelles, seules acceptables pour F1-16 ;
+ * - **démo** : mocks, UNIQUEMENT si `?demo` / `VITE_NGOMA_MODE=demo` a été demandé explicitement ;
+ * - **hors** : ni noyau ni démo (échec du démarrage). Les lectures renvoient du vide et les écritures
+ *   lèvent une erreur explicite : on ne remplace JAMAIS une écriture réelle par une écriture mock.
+ */
+function impls() {
+  if (hasCore()) return { account: coreAccount, messaging: coreMessaging, video: coreVideo }
+  if (isDemoMode()) return { account: mockAccount, messaging: mockMessaging, video: mockVideo }
+  return { account: coreAccount, messaging: coreMessaging, video: coreVideo }
+}
+
+/** Message lisible du mode « hors » : TModeler n'est pas chargé et la démo n'a pas été demandée. */
+export function noCoreMessage(): string {
+  const reason = lastCoreError()
+  return `TModeler n'est pas disponible${reason ? ` (${reason})` : ''}. `
+    + "Aucune écriture n'est enregistrée. Rechargez la page ou vérifiez le build du core."
+}
+
+/** Refuse une écriture non persistable : jamais un faux succès en mémoire. */
+function requireWritable(): void {
+  if (!hasCore() && !isDemoMode()) throw new Error(noCoreMessage())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -42,8 +64,14 @@ class ReadCache<T> {
 
   constructor(private readonly empty: T, private readonly load: (key: string) => Promise<T>) {}
 
+  /**
+   * Dernière valeur connue. Une lecture ne DÉCLENCHE le chargement que si la clé n'est pas encore
+   * connue : sinon chaque rendu relancerait une lecture, dont la réponse provoquerait un nouveau
+   * rendu… et une boucle infinie qui fige le fil principal. Les mises à jour viennent de `refresh()`
+   * (après une écriture confirmée, une connexion, ou un événement du core).
+   */
   read(key = ''): T {
-    this.refresh(key)
+    if (!this.store.has(key)) this.refresh(key)
     return this.store.get(key)?.value ?? this.empty
   }
 
@@ -52,16 +80,23 @@ class ReadCache<T> {
     this.pending.add(key)
     void this.load(key)
       .catch((e: unknown) => {
-        console.warn('Lecture NGoma impossible', e)
+        // Une lecture refusée (droits, session) ne remplace pas la valeur connue par du vide.
+        this.failed = e
+        this.pending.delete(key)
+        this.emit()
         return undefined
       })
       .then((value) => {
         this.pending.delete(key)
         if (value === undefined) return
+        this.failed = null
         this.store.set(key, { value })
         this.emit()
       })
   }
+
+  /** Dernière erreur de lecture, exposée pour l'interface (jamais ignorée en silence). */
+  failed: unknown = null
 
   /** Clés déjà chargées (pour rafraîchir ce que l'écran affiche après une écriture). */
   keys(): string[] {
@@ -75,12 +110,12 @@ class ReadCache<T> {
 
   /**
    * Vide le cache (connexion, déconnexion, changement d'utilisateur).
-   * Une lecture déjà lancée n'est pas jetée : c'est souvent celle du premier rendu du shell,
-   * faite avant l'abonnement de React. La jeter laisserait l'écran vide jusqu'au rechargement.
+   * Les lectures en cours sont laissées tranquilles : elles se termineront et rempliront le store avec
+   * les données de la NOUVELLE session (le core a déjà changé d'identité). Vider `pending` ici
+   * permettrait à l'écran de relancer sans cesse des lectures déjà en cours, en boucle.
    */
   clear() {
     this.store.clear()
-    this.pending.clear()
     this.emit()
   }
 
@@ -96,8 +131,8 @@ type Snapshot<T> = { value: T }
 const accountListeners = new Set<() => void>()
 function emitAccount() { accountListeners.forEach((l) => l()) }
 
-const usersCache = new ReadCache<User[]>([], (key) => impl.account().users(key.replace(/^q:/, '')))
-const userCache = new ReadCache<User | undefined>(undefined, async (key) => impl.account().user(Number(key)))
+const usersCache = new ReadCache<User[]>([], (key) => impls().account.users(key.replace(/^q:/, '')))
+const userCache = new ReadCache<User | undefined>(undefined, async (key) => impls().account.user(Number(key)))
 
 export const accountBridge: AccountBridge = {
   subscribe(listener) {
@@ -111,36 +146,46 @@ export const accountBridge: AccountBridge = {
   },
 
   async restoreSession() {
-    const user = await impl.account().restoreSession()
-    setMe(user?.id ?? 1)
-    usersCache.clear()
-    convsCache.clear()
+    let user: User | null = null
+    try {
+      user = await impls().account.restoreSession()
+    } finally {
+      // Aucune session ⇒ identité nul (0). Une restauration échouée ne doit pas laisser de cache.
+      setMe(user?.id ?? 0)
+      usersCache.clear()
+      userCache.clear()
+      convsCache.clear()
+      messagesCache.clear()
+    }
     return user
   },
 
   async login(identifier, password) {
-    const user = await impl.account().login(identifier, password)
+    const user = await impls().account.login(identifier, password)
     setMe(user.id)
     usersCache.clear()
+    userCache.clear()
     // Le shell lit conversations() dès la connexion : ce cache a pu être rempli par la session
-    // précédente (ou par les mocks avant le démarrage du core) et doit repartir à vide.
+    // précédente et doit repartir à vide. Messages et profils aussi (ancienne identité).
     convsCache.clear()
+    messagesCache.clear()
     return user
   },
 
   async register(name, identifier, password) {
-    const user = await impl.account().register(name, identifier, password)
+    const user = await impls().account.register(name, identifier, password)
     setMe(user.id)
     usersCache.clear()
+    userCache.clear()
     convsCache.clear()
+    messagesCache.clear()
     return user
   },
 
   async logout() {
-    await impl.account().logout()
-    setMe(1)
-    usersCache.clear()
-    convsCache.clear()
+    await impls().account.logout()
+    setMe(0)
+    signOut()
   },
 
   users(query = ''): Promise<User[]> {
@@ -152,29 +197,43 @@ export const accountBridge: AccountBridge = {
   },
 
   async updateProfile(patch) {
-    const user = await impl.account().updateProfile(patch)
+    const user = await impls().account.updateProfile(patch)
     usersCache.clear()
     if (user) userCache.refresh(String(user.id))
     return user
   },
 
   async deleteAccount() {
-    await impl.account().deleteAccount()
-    setMe(1)
-    usersCache.clear()
-    emitAccount()
+    await impls().account.deleteAccount()
+    setMe(0)
+    signOut()
   },
+}
+
+/** Vide tous les caches de session : aucune donnée d'ancienne identité ne doit rester affichée. */
+function signOut() {
+  usersCache.clear()
+  userCache.clear()
+  convsCache.clear()
+  messagesCache.clear()
+  postsCache.clear()
+  userPostsCache.clear()
+  commentsCache.clear()
+  emitAccount()
 }
 
 // --- messagerie ------------------------------------------------------------------------------
 
 const messagingListeners = new Set<() => void>()
 
-const convsCache = new ReadCache<Conversation[]>([], () => impl.messaging().conversations())
-const messagesCache = new ReadCache<Message[]>([], (key) => impl.messaging().messages(Number(key)))
+const convsCache = new ReadCache<Conversation[]>([], () => impls().messaging.conversations())
+const messagesCache = new ReadCache<Message[]>([], (key) => impls().messaging.messages(Number(key)))
 
 function refreshMessaging() {
   convsCache.refresh()
+  // Quand on change de compte, les messages des conversations changent AUSSI (droits, non-lus).
+  // Les rafraîchir évite d'afficher le fil de l'utilisateur précédent.
+  for (const id of messagesCache.keys()) messagesCache.refresh(id)
 }
 
 function messagingSubscribe(listener: () => void) {
@@ -193,8 +252,9 @@ function messagingSubscribe(listener: () => void) {
 }
 
 /** Écriture : on attend la confirmation du core, PUIS on rafraîchit et on notifie. */
-async function messagingWrite<T>(op: Promise<T>): Promise<T> {
-  const value = await op
+async function messagingWrite<T>(op: () => Promise<T>): Promise<T> {
+  requireWritable()
+  const value = await op()
   refreshMessaging()
   for (const id of messagesCache.keys()) messagesCache.refresh(id)
   return value
@@ -213,22 +273,23 @@ export const messagingBridge: MessagingBridge = {
     return Promise.resolve([...messagesCache.read(String(conversationId))].reverse().find((m) => !m.deleted))
   },
 
-  send: (conversationId, text, opts) => messagingWrite(impl.messaging().send(conversationId, text, opts)),
-  edit: (messageId, text) => messagingWrite(impl.messaging().edit(messageId, text)),
-  remove: (messageId) => messagingWrite(impl.messaging().remove(messageId)),
-  react: (messageId, emoji) => messagingWrite(impl.messaging().react(messageId, emoji)),
-  markRead: (conversationId) => messagingWrite(impl.messaging().markRead(conversationId)),
-  setPinned: (conversationId, value) => messagingWrite(impl.messaging().setPinned(conversationId, value)),
-  setMuted: (conversationId, value) => messagingWrite(impl.messaging().setMuted(conversationId, value)),
-  setArchived: (conversationId, value) => messagingWrite(impl.messaging().setArchived(conversationId, value)),
-  createConversation: (title, user) => messagingWrite(impl.messaging().createConversation(title, user)),
+  send: (conversationId, text, opts) => messagingWrite(() => impls().messaging.send(conversationId, text, opts)),
+  edit: (messageId, text) => messagingWrite(() => impls().messaging.edit(messageId, text)),
+  remove: (messageId) => messagingWrite(() => impls().messaging.remove(messageId)),
+  react: (messageId, emoji) => messagingWrite(() => impls().messaging.react(messageId, emoji)),
+  markRead: (conversationId) => messagingWrite(() => impls().messaging.markRead(conversationId)),
+  setPinned: (conversationId, value) => messagingWrite(() => impls().messaging.setPinned(conversationId, value)),
+  setMuted: (conversationId, value) => messagingWrite(() => impls().messaging.setMuted(conversationId, value)),
+  setArchived: (conversationId, value) => messagingWrite(() => impls().messaging.setArchived(conversationId, value)),
+  createConversation: (title, user) => messagingWrite(() => impls().messaging.createConversation(title, user)),
+  addParticipant: (conversationId, userId) => messagingWrite(() => impls().messaging.addParticipant(conversationId, userId)),
 }
 
 // --- publications ----------------------------------------------------------------------------
 
-const postsCache = new ReadCache<Post[]>([], () => impl.video().posts())
-const userPostsCache = new ReadCache<Post[]>([], (key) => impl.video().userPosts(Number(key)))
-const commentsCache = new ReadCache<PostComment[]>([], (key) => impl.video().comments(Number(key)))
+const postsCache = new ReadCache<Post[]>([], () => impls().video.posts())
+const userPostsCache = new ReadCache<Post[]>([], (key) => impls().video.userPosts(Number(key)))
+const commentsCache = new ReadCache<PostComment[]>([], (key) => impls().video.comments(Number(key)))
 
 function refreshVideo() {
   postsCache.refresh()
@@ -236,8 +297,9 @@ function refreshVideo() {
   for (const id of commentsCache.keys()) commentsCache.refresh(id)
 }
 
-async function videoWrite<T>(op: Promise<T>): Promise<T> {
-  const value = await op
+async function videoWrite<T>(op: () => Promise<T>): Promise<T> {
+  requireWritable()
+  const value = await op()
   refreshVideo()
   return value
 }
@@ -258,19 +320,19 @@ export const videoBridge: VideoBridge = {
   posts: () => Promise.resolve(postsCache.read()),
   userPosts: (userId) => Promise.resolve(userPostsCache.read(String(userId))),
 
-  publish: (input) => videoWrite(impl.video().publish(input)),
-  editPost: (postId, caption) => videoWrite(impl.video().editPost(postId, caption)),
-  removePost: (postId) => videoWrite(impl.video().removePost(postId)),
-  toggleLike: (postId) => videoWrite(impl.video().toggleLike(postId)),
+  publish: (input) => videoWrite(() => impls().video.publish(input)),
+  editPost: (postId, caption) => videoWrite(() => impls().video.editPost(postId, caption)),
+  removePost: (postId) => videoWrite(() => impls().video.removePost(postId)),
+  toggleLike: (postId) => videoWrite(() => impls().video.toggleLike(postId)),
   comments: (postId) => Promise.resolve(commentsCache.read(String(postId))),
   addComment: (postId, text, parentId) =>
-    videoWrite(impl.video().addComment(postId, text, parentId).then((c) => {
+    videoWrite(() => impls().video.addComment(postId, text, parentId).then((c) => {
       commentsCache.refresh(String(postId))
       return c
     })),
-  editComment: (commentId, text) => videoWrite(impl.video().editComment(commentId, text)),
-  removeComment: (commentId) => videoWrite(impl.video().removeComment(commentId)),
-  toggleCommentLike: (commentId) => videoWrite(impl.video().toggleCommentLike(commentId)),
+  editComment: (commentId, text) => videoWrite(() => impls().video.editComment(commentId, text)),
+  removeComment: (commentId) => videoWrite(() => impls().video.removeComment(commentId)),
+  toggleCommentLike: (commentId) => videoWrite(() => impls().video.toggleCommentLike(commentId)),
 }
 
 export * from './types'

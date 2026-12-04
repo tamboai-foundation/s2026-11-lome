@@ -20,8 +20,15 @@ function messageOf(code: string): string {
     EMPTY_MESSAGE: 'Le message ne peut pas être vide.',
     EMPTY_POST: 'La publication ne peut pas être vide.',
     EMPTY_COMMENT: 'Le commentaire ne peut pas être vide.',
-    FORBIDDEN: "Vous ne pouvez pas modifier ou supprimer le contenu d'un autre utilisateur.",
+    FORBIDDEN: "Vous ne pouvez pas accéder à cette conversation, ni modifier ou supprimer le contenu d'un autre utilisateur.",
     UNKNOWN_FLAG: 'Préférence inconnue.',
+    REPLY_NOT_FOUND: "Le message auquel vous répondez n'existe pas dans cette conversation.",
+    PARENT_NOT_FOUND: "Le commentaire auquel vous répondez n'existe pas dans cette publication.",
+    MESSAGE_DELETED: 'Ce message a été supprimé.',
+    INVALID_TARGET: 'Vous ne pouvez pas ouvrir une conversation avec vous-même.',
+    ALREADY_PARTICIPANT: 'Cette personne participe déjà à la conversation.',
+    EMPTY_EMOJI: 'Réaction vide.',
+    INVALID_USER: 'Identifiant utilisateur invalide.',
     OPERATION_FAILED: "L'opération a échoué. Réessayez.",
   }
   return messages[code] ?? code
@@ -163,7 +170,7 @@ export class TModelerAccountBridge implements AccountBridge {
     // Le core inscrit l'utilisateur connecté dans le même bloc TGate que la vérification.
     const hash = await sha256(password)
     const user = unwrap(await call<User & { error?: string }>(getCore().ngomaLogin as CoreOp, identifier, hash))
-    return this.open(user, false)
+    return this.open(user)
   }
 
   async register(name: string, identifier: string, password: string): Promise<User> {
@@ -171,14 +178,14 @@ export class TModelerAccountBridge implements AccountBridge {
     const user = unwrap(
       await call<User & { error?: string }>(getCore().ngomaRegister as CoreOp, name, identifier, hash),
     )
-    return this.open(user, false)
+    return this.open(user)
   }
 
   async logout(): Promise<void> {
     if (hasCore()) getCore().ngomaLogout()
     localStorage.removeItem(SESSION_KEY)
     this.me = null
-    this.onUser(-1)
+    this.onUser(0)
     this.listeners.emit()
   }
 
@@ -189,8 +196,13 @@ export class TModelerAccountBridge implements AccountBridge {
 
   async user(id: number): Promise<User | undefined> {
     if (!hasCore() || id <= 0) return undefined
-    const user = await call<User | null>(getCore().ngomaUser as CoreOp, id)
-    return user ?? undefined
+    const user = await call<User | null | { error?: string }>(getCore().ngomaUser as CoreOp, id)
+    // `ngomaUser` exige désormais une session : une erreur du core doit remonter, jamais être
+    // retournée comme si c'était un utilisateur (l'ancien code renvoyait l'objet {"error":…}).
+    if (user && typeof user === 'object' && 'error' in user) {
+      throw new Error(messageOf(user.error ?? 'OPERATION_FAILED'))
+    }
+    return (user as User | null) ?? undefined
   }
 
   async updateProfile(patch: { name?: string; bio?: string }): Promise<User | null> {
@@ -214,7 +226,7 @@ export class TModelerAccountBridge implements AccountBridge {
     unwrap(await call<{ ok: boolean } & { error?: string }>(c.ngomaDeleteAccount as CoreOp))
     localStorage.removeItem(SESSION_KEY)
     this.me = null
-    this.onUser(-1)
+    this.onUser(0)
     this.listeners.emit()
   }
 }
@@ -286,18 +298,19 @@ export class TModelerMessagingBridge implements MessagingBridge {
   }
 
   async markRead(conversationId: number): Promise<void> {
-    await call<{ ok: boolean }>(this.c().ngomaMarkRead as CoreOp, conversationId)
+    // Une erreur (conversation dont on n'est pas membre) doit remonter : pas de faux succès.
+    unwrap(await call<{ ok: boolean } & { error?: string }>(this.c().ngomaMarkRead as CoreOp, conversationId))
   }
 
   private async flag(conversationId: number, name: string, value: boolean): Promise<void> {
-    await this.write(call<{ ok: boolean }>(this.c().ngomaSetFlag as CoreOp, conversationId, name, value))
+    unwrap(await this.write(call<{ ok: boolean } & { error?: string }>(this.c().ngomaSetFlag as CoreOp, conversationId, name, value)))
   }
 
   setPinned(conversationId: number, value: boolean): Promise<void> { return this.flag(conversationId, 'pinned', value) }
   setMuted(conversationId: number, value: boolean): Promise<void> { return this.flag(conversationId, 'muted', value) }
   setArchived(conversationId: number, value: boolean): Promise<void> { return this.flag(conversationId, 'archived', value) }
 
-  /** Avec un utilisateur : réutilise la conversation existante ou en crée une. Sinon : par titre. */
+  /** Avec un utilisateur : réutilise la conversation privée existante ou en crée une. Sinon : par titre. */
   async createConversation(title: string, user?: User): Promise<number> {
     const c = this.c()
     const res = user
@@ -305,6 +318,13 @@ export class TModelerMessagingBridge implements MessagingBridge {
       : await call<{ id: number } & { error?: string }>(c.ngomaCreateConversation as CoreOp, title)
     this.listeners.emit()
     return unwrap(res).id
+  }
+
+  /** Ajoute un membre ; le noyau vérifie que l'appelant participe déjà et que la cible existe. */
+  async addParticipant(conversationId: number, userId: number): Promise<void> {
+    unwrap(await this.write(
+      call<{ ok: boolean } & { error?: string }>(this.c().ngomaAddParticipant as CoreOp, conversationId, userId),
+    ))
   }
 }
 
@@ -325,11 +345,14 @@ export class TModelerVideoBridge implements VideoBridge {
     return value
   }
 
+  /** Fil général : `ngomaPosts(0)`. */
   async posts(): Promise<Post[]> {
-    return unwrap(await call<Post[]>(this.c().ngomaPosts as CoreOp, -1)).map(hydrate)
+    return unwrap(await call<Post[]>(this.c().ngomaPosts as CoreOp, 0)).map(hydrate)
   }
 
+  /** Publications d'un utilisateur : identifiant positif uniquement. */
   async userPosts(userId: number): Promise<Post[]> {
+    if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error('Identifiant utilisateur invalide.')
     return unwrap(await call<Post[]>(this.c().ngomaPosts as CoreOp, userId)).map(hydrate)
   }
 

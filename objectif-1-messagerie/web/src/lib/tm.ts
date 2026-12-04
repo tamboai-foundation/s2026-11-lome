@@ -33,6 +33,7 @@ export type NGomaCore = {
   ngomaSetFlag(conversationId: number, flag: string, value: boolean, done: Done): void
   ngomaCreateConversation(title: string, done: Done): void
   ngomaStartConversationWith(userId: number, done: Done): void
+  ngomaAddParticipant(conversationId: number, userId: number, done: Done): void
   ngomaPosts(userId: number, done: Done): void
   ngomaPublish(caption: string, mediaPath: string, mediaType: string, done: Done): void
   ngomaEditPost(postId: number, caption: string, done: Done): void
@@ -55,23 +56,69 @@ export type NGomaCore = {
 let core: NGomaCore | null = null
 let coreError = ''
 
+/**
+ * Pourquoi le core n'est pas là. L'interface s'en sert pour afficher un état clair : une erreur
+ * de démarrage TModeler ne doit JAMAIS ressembler à une application qui fonctionne.
+ */
+export type CoreFailure =
+  | 'BUNDLE_MISSING'
+  | 'INIT_REFUSED'
+  | 'LOAD_FAILED'
+  | 'DEMO_MODE'
+
+let coreFailure: CoreFailure | null = null
+
+/**
+ * En mode démo, les ponts utilisent des données fictives. Ce mode n'est actif que s'il a été
+ * demandé explicitement (`?demo` dans l'URL ou `VITE_NGOMA_MODE=demo`) ; il ne s'active jamais
+ * tout seul en repli.
+ */
+let demo = false
+
+export function isDemoRequested(): boolean {
+  if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('demo')) return true
+  try {
+    return import.meta.env?.VITE_NGOMA_MODE === 'demo'
+  } catch {
+    return false
+  }
+}
+
+export function coreFailureReason(): CoreFailure | null {
+  return coreFailure
+}
+
+export function isDemoMode(): boolean {
+  return demo
+}
+
 export async function startTModeler(): Promise<boolean> {
+  demo = isDemoRequested()
+  if (demo) {
+    coreFailure = 'DEMO_MODE'
+    coreError = 'Mode démo demandé explicitement (données fictives, non persistées dans TModeler)'
+    return false
+  }
   try {
     const load = Object.values(import.meta.glob<{ default?: unknown }>('../core/ngoma-core-web-wasm-js.mjs'))[0]
     if (!load) {
-      coreError = 'Bundle du core introuvable'
+      coreFailure = 'BUNDLE_MISSING'
+      coreError = 'Bundle du core introuvable (npm run core:build puis npm run sync:core)'
       return false
     }
     const mod = await load()
     const c = (mod.default ?? mod) as NGomaCore
     if (!c.ngomaInit(DB_NAME)) {
+      coreFailure = 'INIT_REFUSED'
       coreError = 'Initialisation TModeler refusée'
       return false
     }
     core = c
     coreError = ''
+    coreFailure = null
     return true
   } catch (e) {
+    coreFailure = 'LOAD_FAILED'
     coreError = e instanceof Error ? e.message : String(e)
     console.warn('Core TModeler indisponible :', e)
     return false

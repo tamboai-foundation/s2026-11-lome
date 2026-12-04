@@ -167,6 +167,10 @@ export class MessagingBridgeMock implements MessagingBridge {
     this.emit()
     return Promise.resolve(id)
   }
+  /** Démo uniquement : un membre de plus, mais aucun contrôle de droits (le noyau, lui, les vérifie). */
+  async addParticipant(_conversationId: number, _userId: number): Promise<void> {
+    this.emit()
+  }
 }
 
 export class VideoBridgeMock implements VideoBridge {

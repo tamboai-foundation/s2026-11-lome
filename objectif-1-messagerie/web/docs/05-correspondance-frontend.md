@@ -179,12 +179,12 @@ export type PostComment = {
 
 | Méthode UI | Implémentation TModeler | Modèle touché |
 |---|---|---|
-| `restoreSession()` | lit `ngoma_user_id`, appelle `ngomaUser` | `User` |
+| `restoreSession()` | lit `ngoma_user_id`, pose l'identité (`ngomaSetCurrentUser`) **puis** appelle `ngomaUser` | `User` |
 | `login(identifier, password)` | SHA-256 puis `ngomaLogin` | `User` |
 | `register(name, identifier, password)` | SHA-256 puis `ngomaRegister` | `User` |
 | `logout()` | `ngomaLogout`, supprime `ngoma_user_id` | session |
-| `users(query)` | `ngomaUsers` | `User` |
-| `user(id)` | `ngomaUser` | `User` |
+| `users(query)` | `ngomaUsers` (session obligatoire) | `User` |
+| `user(id)` | `ngomaUser` (session obligatoire) | `User` |
 | `updateProfile({name,bio})` | `ngomaUpdateProfile` | `User` |
 | `deleteAccount()` | `ngomaDeleteAccount`, supprime la session | `User` |
 
@@ -213,7 +213,7 @@ participants ; sinon une conversation simple est créée.
 
 | Méthode UI | Implémentation TModeler | Modèles touchés |
 |---|---|---|
-| `posts()` | `ngomaPosts(-1)` | `Post`, `PostLike` |
+| `posts()` | `ngomaPosts(0)` | `Post`, `PostLike` |
 | `userPosts(id)` | `ngomaPosts(id)` | `Post`, `PostLike` |
 | `publish({caption,file})` | staging puis `ngomaPublish`, retourne `Post` | `Post` |
 | `editPost(id, caption)` | `ngomaEditPost` | `Post` |
@@ -224,6 +224,19 @@ participants ; sinon une conversation simple est créée.
 | `editComment(id, text)` | `ngomaEditComment` | `Comment` |
 | `removeComment(id)` | `ngomaDeleteComment` | `Comment` |
 | `toggleCommentLike(id)` | `ngomaToggleCommentLike` | `CommentLike` |
+
+Convention de `ngomaPosts(userId)` :
+
+| `userId` | Résultat |
+|---|---|
+| `0` | fil général (toutes les publications non supprimées) |
+| `-1` | publications de l'utilisateur connecté |
+| `id > 0` | publications de l'utilisateur correspondant (tableau vide si inconnu) |
+| `id < -1` | erreur `INVALID_USER` |
+
+Une session est obligatoire dans tous les cas (`NO_CURRENT_USER`). L'onglet « Pour vous »
+appelle `posts()` → `ngomaPosts(0)` ; « Mes vidéos » et le profil d'un tiers appellent
+`userPosts(id)` → `ngomaPosts(id)` avec un identifiant positif.
 
 ## 4. Correspondance des écrans
 

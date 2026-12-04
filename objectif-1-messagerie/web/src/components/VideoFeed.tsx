@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { accountBridge, videoBridge, live, ME, type Post, type PostComment } from '../lib/bridge'
+import { videoBridge, live, type Post, type PostComment } from '../lib/bridge'
 import { Avatar, useBridge } from './Home'
 
 const GRADIENTS = [
@@ -57,14 +57,17 @@ export function PostMiniature({ post }: { post: Post }) {
 }
 
 /** Fil de vidéos façon TikTok (M1 SI, module 3) : défilement vertical, publier, aimer, commenter, modifier et supprimer ses vidéos. */
-export default function VideoFeed() {
+export default function VideoFeed({ me }: { me: number }) {
   const [mineOnly, setMineOnly] = useState(false)
-  const posts = useBridge(videoBridge, () => (mineOnly ? live.video.userPosts(ME) : live.video.posts()))
+  const posts = useBridge(videoBridge, () => (mineOnly && me > 0 ? live.video.userPosts(me) : live.video.posts()))
   const [commentsFor, setCommentsFor] = useState<number | null>(null)
   const [publishing, setPublishing] = useState(false)
   const [activeId, setActiveId] = useState<number | null>(null)
   const [error, setError] = useState('')
   const root = useRef<HTMLDivElement>(null)
+
+  // Aucune session : on ne propose ni « Mes vidéos » ni « Publier » (les écritures échoueraient côté noyau).
+  const signedIn = me > 0
 
   // La vidéo visible (au moins 60 % de l'écran) est lue, les autres sont en pause.
   useEffect(() => {
@@ -84,8 +87,8 @@ export default function VideoFeed() {
     <div className="h-full relative bg-black">
       <div className="absolute top-0 inset-x-0 z-20 flex items-center justify-center gap-5 p-3 text-white bg-gradient-to-b from-black/50 to-transparent">
         <button className={`font-bold text-[15px] ${mineOnly ? 'opacity-60' : 'underline underline-offset-8'}`} onClick={() => setMineOnly(false)}>Pour vous</button>
-        <button className={`font-bold text-[15px] ${mineOnly ? 'underline underline-offset-8' : 'opacity-60'}`} onClick={() => setMineOnly(true)}>Mes vidéos</button>
-        <button className="absolute right-3 rounded-full bg-brand px-4 py-1.5 text-sm font-bold" onClick={() => setPublishing(true)}>+ Publier</button>
+        <button className={`font-bold text-[15px] ${mineOnly ? 'underline underline-offset-8' : 'opacity-60'}`} onClick={() => setMineOnly(true)} disabled={!signedIn}>Mes vidéos</button>
+        <button className="absolute right-3 rounded-full bg-brand px-4 py-1.5 text-sm font-bold" onClick={() => setPublishing(true)} disabled={!signedIn}>+ Publier</button>
       </div>
 
       {error && <p className="absolute top-16 inset-x-0 z-30 mx-auto w-fit rounded-full bg-white/95 text-negative text-sm px-4 py-2">{error}</p>}
@@ -98,22 +101,24 @@ export default function VideoFeed() {
           </div>
         )}
         {posts.map((p) => (
-          <PostCard key={p.id} post={p} active={p.id === activeId} onComments={() => setCommentsFor(p.id)} onError={setError} />
+          <PostCard key={p.id} post={p} active={p.id === activeId} me={me} onComments={() => setCommentsFor(p.id)} onError={setError} />
         ))}
       </div>
-
-      {commentsFor != null && <CommentsSheet postId={commentsFor} onClose={() => setCommentsFor(null)} onError={setError} />}
+      {commentsFor != null && <CommentsSheet postId={commentsFor} onClose={() => setCommentsFor(null)} onError={setError} me={me} />}
       {publishing && <PublishDialog onClose={() => setPublishing(false)} onDone={() => { setPublishing(false); setMineOnly(false); root.current?.scrollTo({ top: 0 }) }} onError={setError} />}
     </div>
   )
 }
 
-function PostCard({ post, active, onComments, onError }: { post: Post; active: boolean; onComments: () => void; onError: (message: string) => void }) {
+function PostCard({ post, active, me, onComments, onError }: { post: Post; active: boolean; me: number; onComments: () => void; onError: (message: string) => void }) {
   const all = useBridge(videoBridge, () => live.video.comments(post.id))
   const count = all.filter((c) => !c.deleted).length
   const [menu, setMenu] = useState(false)
-  const liked = post.likes.includes(ME)
-  const mine = post.authorId === ME
+  // Tant qu'un J'aime est en vol, ou si la session est nulle, on n'affiche pas les actions d'auteur :
+  // le compteur et l'identité sont en cours de mise à jour (le noyau reste seul juge, de toute façon).
+  const [liking, setLiking] = useState(false)
+  const liked = post.likes.includes(me)
+  const mine = me > 0 && !liking && post.authorId === me
 
   async function edit() {
     setMenu(false)
@@ -151,7 +156,12 @@ function PostCard({ post, active, onComments, onError }: { post: Post; active: b
         <button
           className="flex flex-col items-center"
           aria-label="J'aime"
-          onClick={() => { void videoBridge.toggleLike(post.id).catch((e: unknown) => onError(e instanceof Error ? e.message : 'Action impossible')) }}
+          onClick={() => {
+            setLiking(true)
+            videoBridge.toggleLike(post.id)
+              .catch((e: unknown) => onError(e instanceof Error ? e.message : 'Action impossible'))
+              .finally(() => setLiking(false))
+          }}
         >
           <span className="text-3xl drop-shadow">{liked ? '❤️' : '🤍'}</span>
           <span className="text-xs font-bold">{post.likes.length}</span>
@@ -177,7 +187,7 @@ function PostCard({ post, active, onComments, onError }: { post: Post; active: b
 }
 
 /** Commentaires et réponses d'une publication : ajouter, répondre, aimer, modifier et supprimer les siens. */
-function CommentsSheet({ postId, onClose, onError }: { postId: number; onClose: () => void; onError: (message: string) => void }) {
+function CommentsSheet({ postId, onClose, onError, me }: { postId: number; onClose: () => void; onError: (message: string) => void; me: number }) {
   const all = useBridge(videoBridge, () => live.video.comments(postId))
   const [text, setText] = useState('')
   const [replyTo, setReplyTo] = useState<PostComment | null>(null)
@@ -218,10 +228,10 @@ function CommentsSheet({ postId, onClose, onError }: { postId: number; onClose: 
           {roots.length === 0 && <p className="text-sm text-secondary">Aucun commentaire. Soyez le premier !</p>}
           {roots.map((c) => (
             <div key={c.id} className="flex flex-col gap-3">
-              <CommentRow c={c} act={act} onReply={() => { setReplyTo(c); setEditing(null) }} onEdit={() => { setEditing(c); setReplyTo(null); setText(c.text) }} />
+              <CommentRow c={c} act={act} me={me} onReply={() => { setReplyTo(c); setEditing(null) }} onEdit={() => { setEditing(c); setReplyTo(null); setText(c.text) }} />
               {visible.filter((r) => r.parentId === c.id).map((r) => (
                 <div key={r.id} className="ml-10">
-                  <CommentRow c={r} act={act} onReply={() => { setReplyTo(r); setEditing(null) }} onEdit={() => { setEditing(r); setReplyTo(null); setText(r.text) }} />
+                  <CommentRow c={r} act={act} me={me} onReply={() => { setReplyTo(r); setEditing(null) }} onEdit={() => { setEditing(r); setReplyTo(null); setText(r.text) }} />
                 </div>
               ))}
             </div>
@@ -252,9 +262,9 @@ function CommentsSheet({ postId, onClose, onError }: { postId: number; onClose: 
   )
 }
 
-function CommentRow({ c, act, onReply, onEdit }: { c: PostComment; act: (op: Promise<unknown>) => void; onReply: () => void; onEdit: () => void }) {
-  const mine = c.authorId === ME
-  const liked = c.likes.includes(ME)
+function CommentRow({ c, act, me, onReply, onEdit }: { c: PostComment; act: (op: Promise<unknown>) => void; me: number; onReply: () => void; onEdit: () => void }) {
+  const mine = me > 0 && c.authorId === me
+  const liked = c.likes.includes(me)
   return (
     <div className="flex gap-2.5">
       <Avatar name={authorName(c.authorId)} size={32} />
