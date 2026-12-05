@@ -1,14 +1,14 @@
 import { useEffect, useState } from 'react'
-import { accountBridge, videoBridge, live, ME } from '../lib/bridge'
+import { accountBridge, videoBridge, live } from '../lib/bridge'
 import { Avatar, useBridge } from './Home'
 import { PostMiniature } from './VideoFeed'
 
 /** Mon profil (M1 SI, module 1) : modifier mon nom et ma description, voir mes vidéos, me déconnecter, supprimer mon compte. */
-export default function Profile({ onLogout, onDeleted }: { onLogout: () => void; onDeleted: () => void }) {
-  const me = useBridge(accountBridge, () => live.account.user(ME))
-  const posts = useBridge(videoBridge, () => live.video.userPosts(ME))
-  const [name, setName] = useState(me?.name ?? '')
-  const [bio, setBio] = useState(me?.bio ?? '')
+export default function Profile({ me, onLogout, onDeleted }: { me: number; onLogout: () => void; onDeleted: () => void }) {
+  const user = useBridge(accountBridge, () => live.account.user(me))
+  const posts = useBridge(videoBridge, () => (me > 0 ? live.video.userPosts(me) : []))
+  const [name, setName] = useState(user?.name ?? '')
+  const [bio, setBio] = useState(user?.bio ?? '')
   const [saved, setSaved] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -16,10 +16,10 @@ export default function Profile({ onLogout, onDeleted }: { onLogout: () => void;
 
   // Le profil arrive de façon asynchrone : on remplit les champs dès qu'il est disponible.
   useEffect(() => {
-    if (!me) return
-    setName(me.name)
-    setBio(me.bio ?? '')
-  }, [me?.id, me?.name, me?.bio])
+    if (!user) return
+    setName(user.name)
+    setBio(user.bio ?? '')
+  }, [user?.id, user?.name, user?.bio])
 
   async function save() {
     if (busy) return
@@ -45,15 +45,15 @@ export default function Profile({ onLogout, onDeleted }: { onLogout: () => void;
     }
   }
 
-  if (!me) return null
+  if (!user) return null
   return (
     <div className="h-full overflow-y-auto">
       <div className="max-w-xl mx-auto p-4 flex flex-col gap-4">
         <div className="bg-white rounded-3xl shadow-sm p-6 flex flex-col gap-3">
           <div className="flex items-center gap-4">
-            <Avatar name={me.name} size={72} />
+            <Avatar name={user.name} size={72} />
             <div>
-              <h2 className="text-2xl font-extrabold">{me.name}</h2>
+              <h2 className="text-2xl font-extrabold">{user.name}</h2>
               <p className="text-sm text-secondary">{posts.length} vidéo{posts.length > 1 ? 's' : ''} publiée{posts.length > 1 ? 's' : ''}</p>
             </div>
           </div>

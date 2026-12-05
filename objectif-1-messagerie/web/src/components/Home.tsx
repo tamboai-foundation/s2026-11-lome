@@ -43,11 +43,15 @@ export function Avatar({ name, size = 44 }: { name: string; size?: number }) {
   )
 }
 
-export default function Home({ user, bridge, onLogout, openChatWith, onChatOpened }: { user: User; bridge: MessagingBridge; onLogout: () => void; openChatWith?: User | null; onChatOpened?: () => void }) {
+export default function Home({ user, bridge, onLogout, openChatWith, onChatOpened, onNewConversation }: { user: User; bridge: MessagingBridge; onLogout: () => void; openChatWith?: User | null; onChatOpened?: () => void; onNewConversation?: () => void }) {
   const convs = useBridge(bridge, () => live.messaging.conversations())
   const [selected, setSelected] = useState<number | null>(null)
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<Filter>('Toutes')
+  const [error, setError] = useState('')
+  // Force un rendu quand le pont émet (nouvelle conversation, relecture) : sans ça, une
+  // conversation créée après le premier rendu n'apparaît pas dans `convs`.
+  const [, setVersion] = useState(0)
 
   const shown = convs
     .filter((c) => {
@@ -62,19 +66,30 @@ export default function Home({ user, bridge, onLogout, openChatWith, onChatOpene
 
   const current = convs.find((c) => c.id === selected)
 
-  // « Écrire un message » depuis l'écran Personnes : ouvre la conversation de cette personne (la crée si besoin).
+  // « Écrire un message » depuis l'écran Personnes : ouvre la conversation privée de cette personne
+  // (réutilisée si elle existe). Une erreur doit être affichée, pas ignorée.
+  // On abonne l'écran AVANT l'ouverture : la liste des conversations doit se rafraîchir quand elle
+  // change, sans quoi `current` (calculé depuis la liste) reste introuvable et rien ne s'affiche.
+  useEffect(() => {
+    const off = bridge.subscribe(() => setVersion((v) => v + 1))
+    return off
+  }, [bridge])
+
   useEffect(() => {
     if (!openChatWith) return
-    void bridge
+    bridge
       .createConversation(openChatWith.name, openChatWith)
-      .then((id) => setSelected(id))
+      .then((id) => { setError(''); setSelected(id) })
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : 'Conversation impossible à ouvrir'))
     onChatOpened?.()
   }, [openChatWith, bridge, onChatOpened])
 
+  /**
+   * « + Nouveau » ne crée plus une conversation à un seul membre (invisible pour les autres) :
+   * on dirige vers l'écran Personnes, où l'on choisit à qui écrire (conversation privée à deux).
+   */
   function newConversation() {
-    const title = window.prompt('Nom de la conversation')?.trim()
-    if (!title) return
-    void bridge.createConversation(title).then((id) => setSelected(id))
+    onNewConversation?.()
   }
 
   return (
@@ -94,6 +109,7 @@ export default function Home({ user, bridge, onLogout, openChatWith, onChatOpene
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
+        {error && <p className="px-4 py-2 text-[13px] text-negative">{error}</p>}
         <div className="flex gap-2 p-3">
           {FILTERS.map((f) => (
             <button
@@ -108,7 +124,11 @@ export default function Home({ user, bridge, onLogout, openChatWith, onChatOpene
         <div className="flex-1 overflow-y-auto border-t border-hairline">
           {shown.map((c) => (
             <Row key={c.id} c={c} last={live.messaging.lastMessage(c.id)} active={c.id === selected}
-              onClick={() => { setSelected(c.id); void bridge.markRead(c.id) }} />
+              onClick={() => {
+                setSelected(c.id)
+                // Le noyau refuse une conversation dont on n'est pas membre : l'erreur est visible.
+                bridge.markRead(c.id).catch((e: unknown) => setError(e instanceof Error ? e.message : 'Lecture impossible'))
+              }} />
           ))}
         </div>
       </aside>

@@ -57,8 +57,10 @@ export interface MessagingBridge {
   setPinned(conversationId: number, value: boolean): Promise<void>
   setMuted(conversationId: number, value: boolean): Promise<void>
   setArchived(conversationId: number, value: boolean): Promise<void>
-  /** Ouvre (ou crée) la conversation : avec un utilisateur si [user] est fourni, sinon par titre. */
+  /** Ouvre la conversation : avec l'utilisateur si [user] est fourni (privée, 2 membres), sinon par titre. */
   createConversation(title: string, user?: User): Promise<number>
+  /** Ajoute un participant ; l'appelant doit déjà être membre (machine à états côté noyau). */
+  addParticipant(conversationId: number, userId: number): Promise<void>
 }
 
 /** Publication (M1 SI, module 3) : média facultatif (photo ou vidéo) et légende. `mediaUrl` vide : légende seule, affichée sur une carte colorée. */

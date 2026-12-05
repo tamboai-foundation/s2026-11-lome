@@ -42,11 +42,12 @@ export default function Shell({ user, onLogout }: { user: User; onLogout: () => 
       </nav>
       <div className="flex-1 min-h-0 min-w-0">
         {tab === 'messages' && (
-          <Home user={user} bridge={messagingBridge} onLogout={onLogout} openChatWith={openChatWith} onChatOpened={() => setOpenChatWith(null)} />
+          <Home user={user} bridge={messagingBridge} onLogout={onLogout} openChatWith={openChatWith}
+            onChatOpened={() => setOpenChatWith(null)} onNewConversation={() => setTab('people')} />
         )}
-        {tab === 'videos' && <VideoFeed />}
-        {tab === 'people' && <People onWrite={writeTo} />}
-        {tab === 'profile' && <Profile onLogout={onLogout} onDeleted={onLogout} />}
+        {tab === 'videos' && <VideoFeed me={user.id} />}
+        {tab === 'people' && <People me={user.id} onWrite={writeTo} />}
+        {tab === 'profile' && <Profile me={user.id} onLogout={onLogout} onDeleted={onLogout} />}
       </div>
     </div>
   )
