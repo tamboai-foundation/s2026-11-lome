@@ -146,8 +146,9 @@ class ConversationParticipant : TModel<ConversationParticipant>() {
 | `lastReadAt` | borne de calcul des messages non lus |
 | `joinedAt` | date d'ajout |
 
-`(conversation, user)` doit être unique. `ensureParticipant` cherche la ligne
-avant d'en créer une ; c'est cette méthode qui garantit la règle.
+`(conversation, user)` doit être unique. `newParticipant` construit la ligne sans écrire,
+`addParticipant` refuse un doublon (`ALREADY_PARTICIPANT`) et `requireParticipant` vérifie
+l'appartenance avant chaque opération : ces contrôles garantissent la règle.
 
 ### 3.4 `Message`
 
@@ -178,7 +179,7 @@ class Message : TModel<Message>() {
 | `deleted` | suppression logique ; le contenu est effacé mais la ligne reste |
 
 Le contrôleur n'affecte `attachment` que si le chemin est non vide. Affecter `""`
-à un `FileField` rend le modèle invalide et `isave()` n'écrit rien.
+à un `FileField` rend le modèle invalide et `save()` n'écrit rien.
 
 ### 3.5 `MessageReaction`
 
@@ -299,14 +300,19 @@ Règles de mise en œuvre :
 
 ## 5. Lecture, écriture et suppression
 
+Règle TModeler 1.0.1 : **toute lecture/écriture passe par les fonctions publiques `all()`, `save()`
+et `delete()` DANS un bloc `TGate.data { }`**. Aucune fonction interne `i*` (`isave`, `idelete`,
+`iget`…) n'est utilisée ; le `context(TmsScope)` exigé par ces fonctions n'est fourni que par le
+lambda `TGate.data`, donc la règle est garantie par le compilateur.
+
 | Opération | API utilisée | Remarque |
 |---|---|---|
-| lecture complète | `tms.with(tms.lambda).lazy().filter().coreBuild()` | pas de `JOIN`/`GROUP BY` en Wasm |
-| création / mise à jour | `isave()` | écrit la ligne et met à jour `_id` |
-| suppression d'une jointure | `idelete(model)` | utilisé pour réactions et J'aime |
-| suppression d'un compte | `User.tms.idelete(user)` + purge des liens | participations, réactions et J'aime supprimés ; contenus historiques conservés |
-| suppression de contenu | `deleted = true` + `isave()` | messages, publications, commentaires |
-| fichier | `TFile.writeBytes` / `readBytes` | via `ngomaStageFile` / `ngomaReadFileBase64` |
+| lecture complète | `X.tms.all()` | pas de `JOIN`/`GROUP BY` en Wasm : filtrage en Kotlin |
+| création / mise à jour | `X.tms.save(model)` | écrit la ligne et met à jour `_id` |
+| suppression d'une jointure | `MessageReaction.tms.delete(true, list)` / `PostLike` / `CommentLike` | suppression réelle utilisée pour réactions et J'aime |
+| suppression d'un compte | `User.tms.delete(true, mine)` + purge des liens | participations, réactions et J'aime supprimés ; contenus historiques conservés ; conversations sans membre supprimées |
+| suppression de contenu | `deleted = true` puis `save()` | messages, publications, commentaires |
+| fichier | `TFile.writeBytes` / `readBytes` | via `ngomaStageFile` / `ngomaReadFileBase64` (système de fichiers, pas la base : pas de TGate) |
 
 Le contrôleur recharge les listes à chaque appel. Les volumes de démonstration
 sont faibles ; une future version devra ajouter du cache ou des requêtes natives.
@@ -335,14 +341,17 @@ Les exports JS sont des fonctions top-level `@JsExport`, avec des types simples
 |---|---|
 | `ngomaInit`, `ngomaSetCurrentUser`, `ngomaCurrentUserId`, `ngomaLogout` | cycle de vie et session |
 | `ngomaRegister`, `ngomaLogin`, `ngomaUsers`, `ngomaUser`, `ngomaUpdateProfile`, `ngomaDeleteAccount` | comptes |
-| `ngomaConversations`, `ngomaMessages`, `ngomaSend`, `ngomaEditMessage`, `ngomaDeleteMessage`, `ngomaReact`, `ngomaMarkRead`, `ngomaSetFlag`, `ngomaCreateConversation`, `ngomaStartConversationWith` | messagerie |
+| `ngomaConversations`, `ngomaMessages`, `ngomaSend`, `ngomaEditMessage`, `ngomaDeleteMessage`, `ngomaReact`, `ngomaMarkRead`, `ngomaSetFlag`, `ngomaCreateConversation`, `ngomaStartConversationWith`, `ngomaAddParticipant` | messagerie |
 | `ngomaPosts`, `ngomaPublish`, `ngomaEditPost`, `ngomaDeletePost`, `ngomaTogglePostLike`, `ngomaComments`, `ngomaAddComment`, `ngomaEditComment`, `ngomaDeleteComment`, `ngomaToggleCommentLike` | publications et interactions |
 | `ngomaStageFile`, `ngomaReadFileBase64`, `ngomaDiscardFile`, `ngomaFileExists` | médias |
+| `ngomaLogout`, `ngomaCurrentUserId` | session |
+| `ngomaCreateNote`, `ngomaNoteCount` | démonstration `Note` (hors périmètre SI-M01) |
 
-Les lectures renvoient du JSON (`String`). Les mutations renvoient `Boolean`
-lorsqu'un succès/échec est utile, ou rien lorsqu'elles sont idempotentes. Les
-erreurs applicatives sont des objets JSON `{"error":"CODE"}` ; le bridge
-TypeScript les transforme en messages français.
+Chaque opération asynchrone reçoit un callback `(String) -> Unit` appelé **une fois**
+depuis le bloc `TGate.data`, avec le JSON du résultat. Une mutation renvoie `{"ok":true}`
+ou l'objet JSON créé/modifié ; une lecture renvoie un tableau ou un objet. Une erreur
+applicative est `{"error":"CODE"}` et le bridge TypeScript la transforme en message
+français (voir `src/lib/tmodeler.ts`, `messageOf`).
 
 ## 8. Limites connues de TModeler 1.0.1
 
@@ -353,7 +362,7 @@ TypeScript les transforme en messages français.
 | `UNIQUE` non appliqué par le stockage local | la contrainte de `identifier` seule ne suffit pas | vérification avant `register` |
 | pas de `JOIN`, `GROUP BY`, `HAVING` | agrégations impossibles en SQL | listes chargées et filtrées en Kotlin |
 | `TFile` virtuel dans `localStorage` | quota limité (environ 256 Kio selon le navigateur) | staging par morceaux, message d'erreur explicite |
-| `FileField` vide invalide | `isave()` sans effet si on affecte `""` | n'affecter le champ que si le chemin est non vide |
+| `FileField` vide invalide | `save()` sans effet si on affecte `""` | n'affecter le champ que si le chemin est non vide |
 | `TimeField` sans valeur | date à `0` côté DTO | le contrôleur renseigne toujours la date |
 
 Ces limites sont des constats d'implémentation, pas des fonctionnalités
@@ -372,4 +381,6 @@ npm run build        # vérification TypeScript + Vite
 
 Le bundle produit est chargé dynamiquement par `src/lib/tm.ts` via
 `import.meta.glob('../core/ngoma-core-web-wasm-js.mjs')`. Si le chargement ou
-`ngomaInit` échoue, `hasCore()` reste `false` et les ponts utilisent les mocks.
+`ngomaInit` échoue, `hasCore()` reste `false` : l'application affiche un bandeau et
+**refuse les écritures**. Les mocks ne sont utilisés que si le mode démo a été demandé
+explicitement (`?demo` ou `VITE_NGOMA_MODE=demo`, voir `src/lib/bridge.ts`).

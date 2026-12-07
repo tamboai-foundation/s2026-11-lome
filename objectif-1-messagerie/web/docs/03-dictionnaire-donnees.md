@@ -75,7 +75,8 @@ préférences individuelles.
 | `joinedAt` | DATETIME | Oui (applicatif) | — | date d'ajout du participant |
 
 **Règles :** RG2 (unicité applicative `(conversation, user)`), RG8 (non-lus calculés).
-`ensureParticipant` crée la ligne si elle manque et évite les doublons.
+`requireParticipant` vérifie l'appartenance (sinon `FORBIDDEN`) ; `addParticipant`
+refuse un doublon (`ALREADY_PARTICIPANT`) et exige que la cible existe (`USER_NOT_FOUND`).
 
 ## 4. MESSAGE
 
@@ -94,9 +95,11 @@ Rôle : message texte et/ou média dans une conversation, éventuellement en ré
 | `edited` | INTEGER (bool) | Oui | — | passe à `1` après modification ; défaut `0` |
 | `deleted` | INTEGER (bool) | Oui | — | suppression logique ; défaut `0` |
 
-**Règles :** RG6 (suppression logique), RG7 (réponse dans le même fil), RG9 (média
-TModeler), RG11 (`edited`). Le contrôleur vérifie que l'auteur est l'utilisateur
-courant avant modification ou suppression.
+**Règles :** RG6 (suppression logique), RG7 (réponse dans le même fil ; une référence
+invalide est une erreur `REPLY_NOT_FOUND`), RG9 (média TModeler), RG11 (`edited`),
+RG13 (appartenance à la conversation). Le contrôleur vérifie que l'auteur est
+l'utilisateur courant avant modification ou suppression, et refuse un message déjà
+supprimé (`MESSAGE_DELETED`).
 
 ## 5. MESSAGE_REACTION
 
