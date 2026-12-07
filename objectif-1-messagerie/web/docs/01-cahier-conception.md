@@ -4,7 +4,9 @@
 
 **Projet :** NGoma, application de messagerie instantanée et de partage de contenus.
 **Équipe :** Team Lomé — TAMBOai Foundation.
-**Tâche :** F1-15, conception technique du système d'information du Module 1.
+**Tâche :** F1-12, système d'information du Module 1 — trois modules interconnectés
+(utilisateurs, conversations et messages, publications et interactions) avec un CRUD
+cohérent. Le durcissement du contrôle d'accès correspond à F1-16.
 **Périmètre technique :** application web React/TypeScript existante, core métier
 Kotlin compilé en WebAssembly, modélisation et persistance avec TModeler.
 
@@ -105,7 +107,7 @@ Le détail et la justification de chaque règle sont dans
 | # | Règle | Conséquence technique |
 |---|---|---|
 | RG1 | `USER.identifier` unique | contrôle dans `register` + `.unique()` déclaré |
-| RG2 | un participant par `(conversation, user)` | `ensureParticipant` et recherche avant création |
+| RG2 | un participant par `(conversation, user)` | `requireParticipant` pour vérifier l'appartenance ; `addParticipant` refuse un doublon (`ALREADY_PARTICIPANT`) |
 | RG3 | une réaction par `(message, user)` | `react` remplace ou retire la réaction existante |
 | RG4 | un J'aime par `(post, user)` | `togglePostLike` crée ou supprime la ligne |
 | RG5 | un J'aime par `(comment, user)` | `toggleCommentLike` crée ou supprime la ligne |
@@ -116,6 +118,7 @@ Le détail et la justification de chaque règle sont dans
 | RG10 | titre de conversation stocké | `CONVERSATION.title` |
 | RG11 | modification signalée | `edited = true` sur message, publication ou commentaire |
 | RG12 | type de média explicite | `POST.mediaType` vaut `image`, `video` ou vide |
+| RG13 | accès réservé aux membres | `requireCurrentUser`, `requireConversation`, `requireParticipant` en tête de chaque opération de messagerie ; un non-membre reçoit `FORBIDDEN` |
 
 **Point d'attention :** le moteur Wasm de TModeler conserve les lignes en JSON et
 n'applique pas les contraintes `UNIQUE`/`INDEX` déclarées. Les règles RG1 à RG5 sont
@@ -164,7 +167,8 @@ TModeler 1.0.1 / stockage local du navigateur
 | Suppression logique | préserve les réponses et l'historique des conversations |
 | Unicité composite dans le contrôleur | TModeler 1.0.1 ne permet pas de déclarer une contrainte composite |
 | `DB_VERSION = 2` | les 9 modèles ajoutés nécessitent une base repartant vide puis seedée |
-| Fallback mock si le core échoue | l'interface reste démontrable ; le bridge signale l'erreur via `lastCoreError()` |
+| Pas de repli silencieux sur les mocks | si le core échoue, l'application affiche un bandeau et **refuse les écritures** ; les mocks ne servent que si `?demo` / `VITE_NGOMA_MODE=demo` est demandé explicitement (`bridge.ts`), sinon la cohérence et l'isolation des données ne seraient pas garanties |
+| Aucune session ouverte par le seed | le seed ne pose pas `currentUserId` : l'application restaure la session (`ngomaSetCurrentUser`) ou affiche la connexion ; l'annuaire est illisible sans session |
 
 ### 6.3 Alternatives écartées
 
@@ -183,7 +187,8 @@ TModeler 1.0.1 / stockage local du navigateur
 
 1. Le stockage est local au navigateur : les données ne sont pas partagées entre
    appareils. C'est suffisant pour la démonstration du Module 1.
-2. Le compte démo `demo@ngoma` / `demo` est créé par le seed si la base est vide.
+2. Le compte démo `demo@ngoma` / `demo` est créé par le seed si la base est vide. Le seed
+   n'ouvre pas de session : il faut se connecter (ou restaurer une session existante).
 3. Les mots de passe sont hachés en SHA-256 sans sel côté client. Pour une mise en
    production, utiliser un hachage lent côté serveur (Argon2, bcrypt) et TLS.
 4. `TFile` est un système de fichiers virtuel persisté dans `localStorage` ; le quota
@@ -192,23 +197,29 @@ TModeler 1.0.1 / stockage local du navigateur
    contrôleur garantit les règles applicatives ; les index restent des recommandations.
 6. La suppression d'un compte supprime la ligne `USER`, ses participations, ses
    réactions et ses J'aime, afin de ne pas laisser de références orphelines. Les
-   messages, publications et commentaires déjà créés restent en base et s'affichent
-   avec un auteur inconnu, afin de ne pas détruire l'historique des autres
-   participants. Une future politique de conservation/anonymisation devra être
-   décidée.
+   conversations qui n'ont plus aucun membre sont supprimées avec leurs messages ;
+   celles qui gardent d'autres membres sont conservées. Les messages, publications et
+   commentaires déjà créés restent en base et s'affichent avec un auteur inconnu,
+   afin de ne pas détruire l'historique des autres participants. Une future politique
+   de conservation/anonymisation devra être décidée.
 7. Les réponses aux messages et commentaires sont limitées à un niveau dans
    l'interface ; le modèle permet une auto-référence plus profonde, mais le contrôleur
    vérifie au minimum l'appartenance au même fil.
-8. Aucun test automatisé n'est versionné dans ce livrable : les vérifications sont
-   des scénarios navigateur exécutés manuellement via Chromium.
+8. `tests/core-rules.mjs` (`npm run test:core`) vérifie automatiquement les règles
+   contre le bundle Wasm réel dans Chromium : unicité, session obligatoire, annuaire
+   protégé, restauration de session, appartenance aux conversations, auteur seul,
+   `MESSAGE_DELETED`, `REPLY_NOT_FOUND`/`PARENT_NOT_FOUND`, conversation privée
+   (jamais un groupe), `addParticipant`, publications et cascade de `deleteAccount`.
+   L'accessibilité, les autres navigateurs et le multi-onglets restent hors couverture.
 
 ## 8. Critères d'acceptation
 
 - Les 9 entités sont documentées avec identifiant, attributs, types et relations.
 - Le MCD et le MLD sont cohérents avec les modèles Kotlin.
-- Les règles RG1 à RG12 sont implémentées ou explicitement limitées.
+- Les règles RG1 à RG13 sont implémentées ou explicitement limitées.
 - Les trois interfaces `AccountBridge`, `MessagingBridge`, `VideoBridge` sont
-  implémentées par le core TModeler, avec fallback mock.
+  implémentées par le core TModeler ; sans core, les écritures sont refusées (mocks
+  uniquement en mode démo explicite).
 - Les parcours CRUD des trois modules fonctionnent dans le navigateur.
 - `npm run core:build`, `npm run sync:core` et `npm run build` passent.
 - Aucun mot de passe en clair et aucune URL temporaire ne sont persistés.

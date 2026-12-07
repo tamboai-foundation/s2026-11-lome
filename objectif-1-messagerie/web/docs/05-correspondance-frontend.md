@@ -203,11 +203,14 @@ export type PostComment = {
 | `setPinned(id, value)` | `ngomaSetFlag(..., "pinned", ...)` | `ConversationParticipant` |
 | `setMuted(id, value)` | `ngomaSetFlag(..., "muted", ...)` | `ConversationParticipant` |
 | `setArchived(id, value)` | `ngomaSetFlag(..., "archived", ...)` | `ConversationParticipant` |
-| `createConversation(title)` | `ngomaStartConversationWith` ou `ngomaCreateConversation` | `Conversation`, participant |
+| `createConversation(title, user?)` | `ngomaStartConversationWith(user.id)` si `user`, sinon `ngomaCreateConversation(title)` | `Conversation`, participant |
+| `addParticipant(id, userId)` | `ngomaAddParticipant` | `ConversationParticipant` |
 
-`createConversation(title)` cherche d'abord un utilisateur dont le nom correspond
-exactement au titre. S'il existe, la conversation est créée avec les deux
-participants ; sinon une conversation simple est créée.
+`createConversation(title, user?)` : si un `user` est fourni, la seule conversation **privée**
+qui contient déjà exactement les deux membres est réutilisée (jamais un groupe), sinon une
+conversation à deux est créée ; sans `user`, un groupe est créé dont l'appelant est le seul membre.
+Le bridge ne fait plus de correspondance par nom : l'écran « Personnes » passe l'utilisateur
+choisi explicitement.
 
 ### 3.3 Publications (`VideoBridge`)
 
@@ -261,8 +264,8 @@ appelle `posts()` → `ngomaPosts(0)` ; « Mes vidéos » et le profil d'un tier
   récupère l'utilisateur.
 - En cas d'échec, la clé est supprimée et l'écran de connexion est affiché.
 
-`ME` retombe à `1` quand aucun utilisateur n'est connecté, pour rester compatible
-avec le mock. Les écrans n'affichent leurs données qu'après authentification.
+`ME` vaut `0` quand aucun utilisateur n'est connecté : on ne retombe jamais sur un
+utilisateur existant. Les écrans n'affichent leurs données qu'après authentification.
 
 ## 6. Incohérences corrigées
 
@@ -292,21 +295,29 @@ français :
 | `BAD_PASSWORD` | Mot de passe incorrect. |
 | `NO_CURRENT_USER` | Connectez-vous avant de continuer. |
 | `CONVERSATION_NOT_FOUND` | Conversation introuvable. |
+| `FORBIDDEN` | Accès refusé (non-membre ou action sur le contenu d'un autre). |
+| `MESSAGE_NOT_FOUND`, `POST_NOT_FOUND`, `COMMENT_NOT_FOUND` | Contenu introuvable ou supprimé. |
+| `EMPTY_MESSAGE`, `EMPTY_POST`, `EMPTY_COMMENT`, `EMPTY_EMOJI` | Contenu vide refusé. |
+| `REPLY_NOT_FOUND`, `PARENT_NOT_FOUND` | Réponse hors du fil (conversation ou publication). |
+| `MESSAGE_DELETED` | Message supprimé : modification et réaction refusées. |
+| `INVALID_TARGET`, `ALREADY_PARTICIPANT`, `INVALID_USER`, `UNKNOWN_FLAG` | Erreurs de conversation / participant / filtre. |
+| `OPERATION_FAILED` | Échec interne (jamais un faux succès). |
 
-`Auth.tsx` attrape ces erreurs et les affiche. Les autres composants utilisent des
-opérations idempotentes ; un échec silencieux reste possible pour une action
-interdite (par exemple modifier le message d'un autre), et le contrôleur ne
-modifie alors rien.
+`tmodeler.ts` (`messageOf`) traduit ces codes en messages français ; `parse()`/`unwrap()`
+lèvent une `Error` rejetée et les composants l'affichent. Suite à une action
+interdite (par exemple modifier le message d'un autre), le contrôleur **refuse** l'écriture
+et ne modifie rien : l'erreur n'est jamais convertie en faux succès.
 
-## 8. Fallback mock
+## 8. Basculement core / démo
 
 - Si `startTModeler()` échoue, `hasCore()` est faux.
-- `account()`, `messaging()` et `video()` sélectionnent alors les mocks.
+- `impls()` (`src/lib/bridge.ts`) choisit `core` si `hasCore()` ; **la démo (mocks) n'est
+  retenue que si `isDemoMode()` est vrai** (`?demo` / `VITE_NGOMA_MODE=demo`).
+- Sans core ni démo (« hors »), les lectures renvoient du vide et `requireWritable()`
+  **refuse les écritures** : l'application affiche un bandeau au lieu de simuler un succès.
 - Les abonnements sont branchés sur les deux implémentations, donc un basculement
-  tardif est visible.
+  tardif (chargement asynchrone du Wasm) est visible.
 - `lastCoreError()` conserve la raison de l'échec pour le diagnostic.
-- Le mock reste la référence de comportement pour l'interface, mais le core est
-  l'implémentation cible dès qu'il est disponible.
 
 ## 9. Cohérence des identifiants
 

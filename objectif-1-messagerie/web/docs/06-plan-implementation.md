@@ -36,7 +36,7 @@ des trois modules est connu.
 |---|---|
 | identifier les 9 entités et leurs relations | MCD dans `ngoma-modele-donnees.md` |
 | définir clés, types et contraintes | MLD dans `ngoma-modele-donnees.md` |
-| formaliser les règles de gestion | RG1 à RG12 |
+| formaliser les règles de gestion | RG1 à RG13 |
 | décrire chaque attribut | `03-dictionnaire-donnees.md` |
 | documenter les choix et limites | `01-cahier-conception.md` |
 
@@ -81,14 +81,15 @@ Chaque modèle :
 | Tâche | Zone dans `NGomaCore.kt` |
 |---|---|
 | initialisation et version de base | `DB_VERSION`, `init` |
-| helpers de lecture et de conversion | `refId`, `msOf`, `allOf`, `lastMessageOf`, `unreadOf` |
+| helpers de lecture et de conversion | `refId`, `fileValue`, `fileName`, `msOf`, `userJson`, `messageJson` |
+| helpers d'autorisation (purs, sur données déjà lues) | `requireCurrentUser`, `requireConversation`, `requireParticipant`, `requireMessage` |
 | comptes | `register`, `login`, `users`, `user`, `updateProfile`, `deleteAccount` |
-| conversations | `createConversation`, `startConversationWith`, `conversations` |
+| conversations | `createConversation`, `startConversationWith`, `addParticipant`, `conversations` |
 | messages | `messages`, `send`, `editMessage`, `deleteMessage`, `react`, `markRead`, `setFlag` |
 | publications | `posts`, `publish`, `editPost`, `deletePost`, `togglePostLike` |
 | commentaires | `comments`, `addComment`, `editComment`, `deleteComment`, `toggleCommentLike` |
 | médias | `stageFile`, `readFileBase64`, `discardFile`, `fileExists` |
-| seed de démonstration | `seedDemo` |
+| seed de démonstration | remplissage dans `init`, sous `if (User.tms.all().isEmpty())`, dans le même bloc `TGate.data` (aucune session ouverte) |
 
 Points d'implémentation importants :
 
@@ -101,8 +102,8 @@ Points d'implémentation importants :
 - `deleteAccount` supprime la ligne `USER`, ses participations, réactions et J'aime,
   puis remet `currentUserId` à `-1` ; les contenus rédigés restent pour l'historique.
 
-**Critère de sortie :** le contrôleur compile et les exports `ngoma…` sont
-présents dans le bundle Wasm.
+**Critère de sortie :** le contrôleur compile et les exports `ngoma…` (dont
+`ngomaAddParticipant`) sont présents dans le bundle Wasm.
 
 ### Phase 4 — Build et synchronisation du core
 
@@ -158,8 +159,9 @@ signature publique, hors évolutions explicitement documentées.
 | afficher les erreurs de connexion | `Auth.tsx` |
 | adapter les mocks aux nouvelles signatures | `src/lib/mock.ts` |
 
-**Critère de sortie :** l'interface fonctionne avec le core et conserve un
-fallback mock si le Wasm est indisponible.
+**Critère de sortie :** l'interface fonctionne avec le core ; si le Wasm est
+indisponible, les écritures sont refusées et un bandeau l'affiche. Les mocks ne sont
+utilisés qu'en mode démo explicite (`?demo` / `VITE_NGOMA_MODE=demo`).
 
 ### Phase 8 — Vérification et documentation
 
@@ -182,7 +184,7 @@ Phase 5 ─► Phase 6 ─► Phase 7 ─► Phase 8
 
 - La phase 5 peut démarrer dès que les noms d'exports de la phase 3 sont figés.
 - La phase 6 dépend du contrat de la phase 5.
-- La phase 7 ne doit pas être mergée avant que le fallback mock soit testé.
+- La phase 7 ne doit pas être mergée avant que les modes « core » et « hors » soient testés.
 - La phase 8 exige un bundle synchronisé, pas seulement le code Kotlin.
 
 ## 4. Fichiers modifiés ou créés
@@ -225,7 +227,9 @@ docs/03-dictionnaire-donnees.md
 docs/04-modeles-tmodeler.md
 docs/05-correspondance-frontend.md
 docs/06-plan-implementation.md
+scripts/core-build.mjs
 scripts/sync-core.mjs
+tests/core-rules.mjs
 README.md
 package.json
 ```
@@ -233,8 +237,9 @@ package.json
 ## 5. Vérifications exécutées
 
 **Environnement :** Windows, Node/Vite 6.4.6, Chromium piloté par un script de
-vérification, core Kotlin/Wasm compilé localement. Les scripts de test navigateur
-sont des outils temporaires, non versionnés.
+vérification, core Kotlin/Wasm compilé localement. Les tests automatisés des règles
+métier sont versionnés (`tests/core-rules.mjs`, `npm run test:core`) ; les éventuels
+scripts de parcours d'écran restent des outils ponctuels, non versionnés.
 
 ### 5.1 Build
 
@@ -285,7 +290,7 @@ bulle dans le panneau de conversation.
 
 ### 5.3 Ce que les tests ne couvrent pas encore
 
-- Tests automatisés versionnés (Vitest, Playwright, tests Kotlin).
+- Tests des écrans React (aucun test de composant versionné).
 - Synchronisation multi-onglets et multi-appareils.
 - Quota de stockage saturé et très gros médias vidéo.
 - Accès concurrent de deux utilisateurs au même contenu.
@@ -300,47 +305,34 @@ bulle dans le panneau de conversation.
 - [x] le contrôleur expose les opérations CRUD des trois modules ;
 - [x] un compte de démonstration est seedé ;
 - [x] les trois ponts TModeler implémentent les interfaces existantes ;
-- [x] le fallback mock est conservé ;
+- [x] sans core, les écritures sont refusées (mocks uniquement en mode démo explicite) ;
+- [x] les règles métier sont vérifiées par `tests/core-rules.mjs` (`npm run test:core`) ;
 - [x] les parcours CRUD principaux ont été vérifiés dans Chromium ;
 - [x] `npm run build` passe après la dernière modification ;
 - [x] une branche de travail a été créée et poussée ; la proposition de PR est prête ;
 - [x] aucun mot de passe en clair n'est stocké ;
 - [x] aucun média n'est stocké sous forme d'URL temporaire.
 
-## 7. Intégration Git prévue
+## 7. Reproductibilité
 
-L'objectif est de ne pas pousser directement sur `develop`. La branche
-`feature/ngoma-si-m01-tmodeler` a été créée depuis `develop` et poussée sur
-`origin`. Aucune modification n'a été poussée sur `develop`.
-
-Lien pour ouvrir la pull request :
-https://github.com/tamboai-foundation/s2026-11-lome/pull/new/feature/ngoma-si-m01-tmodeler
-
-Titre proposé : `feat(ngoma): raccorder les modèles TModeler aux trois modules SI-M01`.
+Pour vérifier ce livrable sur une machine vierge, depuis `web/` :
 
 ```bash
-git switch -c feature/ngoma-si-m01-tmodeler
-git add web/README.md web/docs web/core/src/commonMain/kotlin/ai/tambo/foundation/ngoma \
-        web/src web/package.json
-git commit -m "feat(ngoma): raccorder les modèles TModeler aux trois modules SI-M01"
-git push -u origin feature/ngoma-si-m01-tmodeler
+npm install
+npm run core:build     # compile le core Kotlin/Wasm (gradlew :wasmJsBrowserProductionLibraryDistribution)
+npm run sync:core      # copie le bundle dans src/core (jamais dans public/)
+npm run build          # tsc -b + vite build
+npx patchright install chromium   # une fois par machine
+npm run test:core      # règles métier contre le bundle Wasm réel
+npm run dev            # compte de démonstration demo@ngoma / demo
 ```
 
-Puis ouvrir une pull request vers `develop` avec :
-
-- résumé des trois modules ;
-- liste des 9 modèles ;
-- commandes de build ;
-- résultats des vérifications ;
-- limites connues (stockage local, unicité applicative, quota média) ;
-- captures ou scénarios de test si disponibles.
-
-Ne pas inclure les scripts de test navigateur temporaires ni les fichiers de
-build générés s'ils ne sont pas suivis par le dépôt.
+Les fichiers générés (`core/build`, `src/core/*.wasm`, `src/core/*.mjs`) sont des
+artefacts de build : ils ne font pas partie du livrable de conception.
 
 ## 8. Suites recommandées
 
-1. Ajouter des tests Kotlin sur les règles RG1 à RG7 et RG10 à RG12.
+1. Ajouter des tests Kotlin (unitaires) sur les helpers d'autorisation, en complément de `tests/core-rules.mjs`.
 2. Ajouter des tests Playwright versionnés pour les trois parcours CRUD.
 3. Décider d'une politique de conservation lors de la suppression d'un compte
    (anonymisation ou conservation de l'historique).

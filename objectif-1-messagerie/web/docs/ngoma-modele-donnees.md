@@ -183,7 +183,7 @@ Lecture des cardinalités (sens gauche → droite) :
 | # | Règle |
 |---|---|
 | RG1 | `USER.identifier` est unique : un email/téléphone = un compte. |
-| RG2 | Un utilisateur ne participe qu'une fois à une conversation : unicité `(conversation, user)` dans `CONVERSATION_PARTICIPANT`. |
+| RG2 | Un utilisateur ne participe qu'une fois à une conversation : unicité `(conversation, user)` dans `CONVERSATION_PARTICIPANT`. `addParticipant` refuse un doublon (`ALREADY_PARTICIPANT`) et `requireParticipant` vérifie l'appartenance. |
 | RG3 | Un utilisateur ne réagit qu'une fois à un message : unicité `(message, user)` dans `MESSAGE_REACTION`. L'interface peut remplacer la réaction existante, mais jamais la dupliquer. |
 | RG4 | Un utilisateur n'aime qu'une fois une publication : unicité `(post, user)` dans `POST_LIKE`. `toggleLike` crée ou supprime la ligne. |
 | RG5 | Un utilisateur n'aime qu'une fois un commentaire : unicité `(comment, user)` dans `COMMENT_LIKE`. |
@@ -194,11 +194,19 @@ Lecture des cardinalités (sens gauche → droite) :
 | RG10 | Le titre d'une conversation est stocké dans `CONVERSATION.title`. |
 | RG11 | Un message, une publication ou un commentaire modifié porte `edited = true`. |
 | RG12 | `POST.mediaType` vaut `image`, `video` ou vide (publication sans média : carte colorée avec la légende). |
+| RG13 | Une opération de messagerie exige une session (`requireCurrentUser`) et l'appartenance à la conversation (`requireConversation`, `requireParticipant`). Aucune opération n'inscrit un utilisateur de force : un non-membre reçoit `FORBIDDEN`. |
 
 > **Moteur web** : le moteur de stockage Wasm de TModeler conserve les lignes en JSON et **n'applique
 > pas** les contraintes `UNIQUE`/`INDEX` déclarées sur les champs. Les règles RG1 à RG5 sont donc
-> garanties par le contrôleur (bridge), les `.unique()` restant déclarés pour les cibles natives
+> garanties par le contrôleur (`NGomaBridge`), les `.unique()` restant déclarés pour les cibles natives
 > (Android/JVM) et pour documenter le schéma.
+>
+> **Périmètre des règles RG8 et RG13** : l'interface n'expose aucune opération de suppression d'un
+> message, d'une publication ou d'un commentaire **déjà supprimé** ; ces opérations sont refusées par le
+> contrôleur (`MESSAGE_DELETED`, `POST_NOT_FOUND`, `COMMENT_NOT_FOUND`). De même, `editMessage`,
+> `deleteMessage`, `react`, `markRead` et `setFlag` exigent l'appartenance à la conversation ; pour les
+> publications, la session est exigée mais pas un droit d'accès particulier (fil public à tous les
+> comptes connectés).
 
 ## 3. MLD
 
